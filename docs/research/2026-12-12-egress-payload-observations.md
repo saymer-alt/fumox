@@ -1,0 +1,14 @@
+# Research: endpoint-dependent egress and payload health (2026-12-12)
+
+Baseline fork main 2e4ecd504198a136de92b0992395484a64a49478. Read README and USERGUIDE sections 8–11. This is a research memo, not a bug report or implementation request.
+
+Existing documented behavior already covers T1 TCP/TLS vs T2 real tunnel, suspect test endpoint handling, pinned listeners for trace/speed, Cloudflare trace egress IP/ASN/country, filtering on confirmed egress and speed, timestamps, quarantine, and SSRF guard. Speed/trace measurement failure is intentionally metric-only (does not change status); a partial download reports actual bytes/time. Do not duplicate or remove these mechanisms. sub-filter is deprecated per its README; focus here.
+
+User reports from a public forum (not Fumox-specific): client shows healthy ping while traffic stalls; two IP checkers show different local/foreign addresses after a client routing change. Neither proves a Fumox defect or even same tunnel. Private provenance retained in NTC Research; no credentials included.
+
+## Narrow questions for upstream
+1. Does a single Cloudflare trace represent all destinations for a proxy with destination-dependent routing? Is egress country accurately labelled as the measured endpoint's egress, not universal? A comparison across two trusted controlled destinations may be useful on demand, with same pinned listener, address family, and timestamp. Distinguish client split routing from upstream egress differences, NAT/load-balancing, and database error. UNKNOWN rather than fabricate country. UA or government ASN concerns require explicit evidence and optional operator policy, not blanket filtering.
+2. Can operators distinguish complete vs partial payload measurement in existing history/UI? A T2 success plus subsequent payload failure should remain distinct and visible; do not make speed failure a quarantine gate. Consider recording measured bytes, expected size, completion/termination reason if not already present. A short generate_204 is not evidence that larger transfers work.
+3. Is a small two-target diagnostic possible using current facilities rather than new probe architecture? Existing trace/speed and configurable test_url may suffice. Keep checks optional, bounded and cached, strict TLS, no secret logs, no third-party public keys, no new unsolicited probes. SSRF, pinned routing, endpoint failure safeguards and unknown semantics must remain.
+
+Acceptance candidate only if reproducible: controlled proxy returns valid short response then stalls on bounded payload; destination A/B returns different observed egress; endpoint-wide outage gives UNKNOWN/suspect, no mass quarantine. Use synthetic fixtures; compare current implementation first. STOP if existing metrics answer the questions. Upstream discussion, not change request; no fork/release/deploy or upstream contact performed.
