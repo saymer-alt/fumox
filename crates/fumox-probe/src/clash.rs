@@ -6,51 +6,140 @@
 //! unambiguously.
 
 use fumox_core::formats::clash::entry_to_clash_named;
-use fumox_core::models::{Param, ProxyEntry, Scheme};
-use fumox_core::repo::proxies::ProxyRow;
+use fumox_core::models::{Param, ProxyEntry, Scheme, is_insecure_param};
 use serde_norway::Value;
-
-/// Schemes meow-rs can actually tunnel. naive has no mihomo counterpart and
-/// tuic/mieru are unsupported, so they never enter a T2 batch.
-pub fn is_supported(scheme: Scheme) -> bool {
-    matches!(
-        scheme,
-        Scheme::Vless
-            | Scheme::Vmess
-            | Scheme::Trojan
-            | Scheme::Ss
-            | Scheme::Hysteria2
-            | Scheme::Socks5
-            | Scheme::Snell
-            | Scheme::AnyTls
-    )
-}
 
 /// Deterministic name of a proxy inside the generated config.
 pub fn proxy_name(proxy_id: i64) -> String {
     format!("fumox-{proxy_id}")
 }
 
-/// Shorthand for integer YAML scalars.
+/// One record of a T2 batch, the input of [`generate`]: the entry as the
+/// calling layer parsed it from storage (this module only formats), the
+/// id the results map back to, and the vetted address the proxy dials
+/// when IP pinning is on (`None` keeps the entry's own host).
+pub struct BatchRow {
+    pub id: i64,
+    pub entry: ProxyEntry,
+    pub vetted: Option<std::net::IpAddr>,
+}
+
+/// The speed-measurement plan of one batch: which rows are due for a
+/// (re)measurement, and on which of the engine's pre-started listeners
+/// they run. Empty = no lanes, the batch is delay-only.
+///
+/// meow-rs v0.29.0 treats `listeners:` as a startup snapshot: `PUT /configs`
+/// cannot add, remove or retarget one, and there is no per-listener
+/// `proxy:` override in this release. The mixed listeners are declared
+/// once in the kernel's bootstrap config; each batch only renders the
+/// hot-reloadable `IN-PORT,<port>,fumox-{id}` rule that pins a lane's flows
+/// to the proxy under test. The ports come from `GET /listeners` (they are
+/// `port: 0` at startup, so meow picks free ones).
+pub struct SpeedPlan {
+    /// The ids due for a measurement. `due` is the *input* (the caller
+    /// decides from `speed_at` staleness); the lanes rendered from it are
+    /// capped at [`ports.len()`][SpeedPlan::ports] and reported back in
+    /// the generated batch, because a row the config skipped (its entry
+    /// cannot be serialized) must not get a lane.
+    pub due: std::collections::HashSet<i64>,
+    /// The engine's measurement-listener ports, in lane order. The probe
+    /// reads them from `GET /listeners` before the batch (ephemeral, so
+    /// they are only known at runtime).
+    pub ports: Vec<u16>,
+}
+
+impl SpeedPlan {
+    pub fn empty() -> Self {
+        Self {
+            due: std::collections::HashSet::new(),
+            ports: Vec::new(),
+        }
+    }
+}
+
+/// The generated batch config plus what the caller needs to drive it:
+/// the ids actually carried by the YAML (a record the core mapping cannot
+/// express is skipped) and the pinned lanes of the speed plan.
+pub struct GeneratedBatch {
+    pub yaml: String,
+    pub included: Vec<i64>,
+    /// `(proxy id, listener port)` in lane order: lane `i` is the
+    /// `i`-th *included* row that was due, pinned by an
+    /// `IN-PORT,<port>,fumox-{id}` rule to that proxy's tunnel.
+    pub speed_lanes: Vec<(i64, u16)>,
+}
+
 fn num(value: i64) -> Value {
     Value::Number(value.into())
 }
 
-/// Generate the full Clash config for one T2 batch, returning the YAML plus
-/// the ids of the rows actually included in it.
+/// The required credential field a scheme's entry must carry for the
+/// engine config, as a short problem description; `None` when the entry is
+/// complete. meow-rs (mihomo) refuses a config whose proxy carries no
+/// credential, and one such record voids the whole batch at
+/// `PUT /configs`, so the caller rejects the record itself before the
+/// config is generated. `socks5` may run without a credential (an
+/// anonymous proxy is valid); only a one-sided `user:pass` is malformed.
+pub fn required_field_problem(entry: &ProxyEntry) -> Option<&'static str> {
+    let credential = entry.credential.trim();
+    match entry.scheme {
+        Scheme::Vless | Scheme::Vmess if credential.is_empty() => Some("missing uuid"),
+        Scheme::Trojan | Scheme::Hysteria2 | Scheme::Snell | Scheme::AnyTls
+            if credential.is_empty() =>
+        {
+            Some("missing password")
+        }
+        Scheme::Ss => match credential.split_once(':') {
+            Some((cipher, password)) if !cipher.is_empty() && !password.is_empty() => None,
+            _ => Some("missing cipher or password"),
+        },
+        Scheme::Socks5 => match credential.split_once(':') {
+            Some(("", _)) | Some((_, "")) => Some("missing username or password"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Generate the full Clash config for one T2 batch, returning the YAML
+/// plus the ids of the records actually included in it and the pinned
+/// listener lanes of the speed plan.
 ///
-/// Certificate verification is not forced off: T2 carries the proxy's own
-/// credential through the tunnel, so only entries whose own params ask for
-/// it get skip-cert-verify.
+/// The insecure parameters travel in from an untrusted feed and are not
+/// carried into the T2 config: T2 carries the proxy's own credential
+/// through the tunnel, so the generator drops them before the mapping runs
+/// (see [`proxy_to_value`]) instead of tunnel-testing with verification
+/// off behind the operator's back.
+///
+/// `secret` is the controller secret the kernel runs with. meow-rs v0.30.0
+/// refuses a reload that adds, changes or removes the YAML secret ("changing
+/// the controller secret requires a restart"), so the reload document has to
+/// repeat the secret the kernel already has — the probe knows it, it
+/// authenticates with it against the very same controller. An empty secret
+/// is left out of the document: the kernel's own secret is empty then (an
+/// unauthenticated controller, or a kernel started with `--secret`), and
+/// the two compare equal.
 pub fn generate(
-    rows: &[ProxyRow],
-    pins: &std::collections::HashMap<String, std::net::IpAddr>,
+    rows: &[BatchRow],
     ipv6: bool,
-) -> serde_norway::Result<(String, Vec<i64>)> {
+    speed: &SpeedPlan,
+    secret: &str,
+) -> serde_norway::Result<GeneratedBatch> {
     let mut included = Vec::new();
     let mut proxies = Vec::new();
+    let mut speed_lanes = Vec::new();
     for row in rows {
-        if let Some(value) = proxy_to_value(row, pins) {
+        if let Some(value) = proxy_to_value(row) {
+            // A lane is only pinned for a row that made it into the
+            // config: a skipped row has no proxy for an IN-PORT rule to
+            // target, and a measurement would have nothing to tunnel through
+            if !speed.due.contains(&row.id) || speed_lanes.len() >= speed.ports.len() {
+                included.push(row.id);
+                proxies.push(value);
+                continue;
+            }
+            let port = speed.ports[speed_lanes.len()];
+            speed_lanes.push((row.id, port));
             included.push(row.id);
             proxies.push(value);
         }
@@ -61,74 +150,146 @@ pub fn generate(
     root.insert(Value::String("socks-port".into()), num(0));
     root.insert(Value::String("allow-lan".into()), Value::Bool(false));
     root.insert(Value::String("mode".into()), Value::String("rule".into()));
+    // warning, not silent: a fully quiet kernel hides what a T2 batch
+    // died of (config rejects, listen failures); per-request chatter
+    // below warning stays off
     root.insert(
         Value::String("log-level".into()),
-        Value::String("silent".into()),
+        Value::String("warning".into()),
     );
     // Emitted explicitly, never left to the engine default: meow-rs 0.22.0
     // made `ipv6` effective end-to-end, so an omitted key is a real
-    // behavioural choice (IPv4-only) that `[meow].ipv6` should own.
+    // behavioural choice (IPv4-only) that `[meow].ipv6` should own
     root.insert(Value::String("ipv6".into()), Value::Bool(ipv6));
+    // The controller secret, repeated verbatim: the kernel refuses a
+    // reload that changes it (meow-rs v0.30.0), so a document without the
+    // key would be read as "the secret is gone" and the whole batch would
+    // be refused
+    if !secret.is_empty() {
+        root.insert(Value::String("secret".into()), Value::String(secret.into()));
+    }
     root.insert(Value::String("proxies".into()), Value::Sequence(proxies));
-    Ok((serde_norway::to_string(&Value::Mapping(root))?, included))
+    // IN-PORT rules are hot-reloadable, unlike `listeners:` (a startup
+    // snapshot in meow-rs v0.29.0). Each pre-started measurement lane is
+    // pinned to the proxy under test by its inbound port; the final
+    // MATCH,DIRECT keeps every other flow out of the tunnels. A missing
+    // target fails closed, so a lane is only rendered for an included row.
+    let mut rules: Vec<Value> = speed_lanes
+        .iter()
+        .map(|(id, port)| Value::String(format!("IN-PORT,{port},{}", proxy_name(*id))))
+        .collect();
+    rules.push(Value::String("MATCH,DIRECT".into()));
+    root.insert(Value::String("rules".into()), Value::Sequence(rules));
+    Ok(GeneratedBatch {
+        yaml: serde_norway::to_string(&Value::Mapping(root))?,
+        included,
+        speed_lanes,
+    })
 }
 
-/// Map one DB row onto a Clash proxy definition; returns `None` for
-/// unsupported schemes (they are skipped, never fatal, log+skip policy).
+/// Prefix of the measurement listeners declared in the kernel's bootstrap
+/// config. The probe matches `GET /listeners` entries against it and uses
+/// the reported port of each for one speed lane.
+pub const MEASURE_LISTENER_PREFIX: &str = "fumox-measure-";
+
+/// Extract the measurement-listener ports from the kernel's `GET /listeners`
+/// reply, sorted numerically and capped at `max`. The kernel binds them
+/// with `port: 0` at startup, so these ports are only known at runtime.
 ///
-/// When `pins` contains an entry for the row's host, the entry is cloned with
-/// `host` replaced by the pinned IP literal before being serialized. This
-/// closes the vet/dial TOCTOU the same way T1 closes it: the proxy dials the
-/// vetted address, not whatever the OS resolver returns next. mihomo accepts
-/// an IP literal in `server`, and an IP is no certificate server name, so
-/// pinning also carries the proxy's own hostname into the scheme's
-/// server-name param (see [`carry_server_name`]): the entry's `sni` /
-/// `servername` when it has one, its pre-pin host when it does not, which is
-/// what keeps certificate verification (never forced off here, see
-/// [`generate`]) pointed at the right name while the hostname itself never
-/// enters the dial.
-fn proxy_to_value(
-    row: &ProxyRow,
-    pins: &std::collections::HashMap<String, std::net::IpAddr>,
-) -> Option<Value> {
-    let entry = row.to_entry().ok()?;
-    if !is_supported(entry.scheme) {
-        return None;
+/// Returns `Err` when the kernel reports fewer than `max` lanes: a missing
+/// lane would silently leave a due proxy unmeasured. The caller decides
+/// whether that degrades to delay-only or fails the batch.
+pub fn measurement_ports(
+    listeners: &[crate::meow::MeowListener],
+    max: usize,
+) -> Result<Vec<u16>, String> {
+    let mut ports: Vec<u16> = listeners
+        .iter()
+        .filter(|listener| listener.name.starts_with(MEASURE_LISTENER_PREFIX))
+        .map(|listener| listener.port)
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    if ports.len() < max {
+        return Err(format!(
+            "the engine reported {} measurement listener(s) but {max} are needed",
+            ports.len()
+        ));
     }
-    let mut entry = entry;
-    if let Some(ip) = pins.get(&row.host) {
-        carry_server_name(&mut entry, &row.host);
+    ports.truncate(max);
+    Ok(ports)
+}
+
+/// Map one batch record onto a Clash proxy definition; returns `None` for
+/// entries the core mapping cannot express (skipped, never fatal). The
+/// core mapping is the single source of truth for what meow-rs can
+/// tunnel: the probe keeps no second list.
+///
+/// When the record carries a vetted address, the entry is cloned with
+/// `host` replaced by that address before being serialized, closing the
+/// vet/dial TOCTOU the same way T1 closes it. mihomo accepts an IP
+/// literal in `server`, and an IP is no certificate server name, so
+/// pinning also carries the proxy's own hostname into the scheme's
+/// server-name param (see [`carry_server_name`]): the entry's
+/// `sni`/`servername` when it has one, its pre-pin host when it does not
+/// (its insecure toggle is dropped here, see [`generate`]).
+fn proxy_to_value(row: &BatchRow) -> Option<Value> {
+    let mut entry = row.entry.clone();
+    if let Some(ip) = row.vetted {
+        let pre_pin_host = entry.host.clone();
+        carry_server_name(&mut entry, &pre_pin_host);
         entry.host = ip.to_string();
     }
-    entry_to_clash_named(&entry, &proxy_name(row.id))
+    // The insecure parameters come from the feed, not from the operator:
+    // dropping them keeps the shared mapping from rendering
+    // `skip-cert-verify` into the T2 config
+    entry.params.retain(|p| !is_insecure_param(p));
+    let value = entry_to_clash_named(&entry, &proxy_name(row.id))?;
+    engine_knows_network(&value).then_some(value)
+}
+
+/// Whether meow-rs registers a proxy carrying this `network`: it drops the
+/// ones it does not know, and the delay endpoint then answers 404 for a
+/// name that never existed. The core mapping passes unknown spellings
+/// through for a capable client, so the engine's own list has to be asked
+/// here. A proxy without a `network` key is plain tcp.
+fn engine_knows_network(value: &Value) -> bool {
+    match value
+        .as_mapping()
+        .and_then(|mapping| mapping.get("network"))
+        .and_then(Value::as_str)
+    {
+        None => true,
+        Some(network) => matches!(
+            network,
+            "tcp" | "ws" | "httpupgrade" | "grpc" | "h2" | "http" | "xhttp"
+        ),
+    }
 }
 
 /// The parameter the shared mapping reads the TLS server name from, as
 /// (destination key, source keys in the order they must be consulted), per
 /// scheme (`formats::clash`). `None` for the schemes the mapping never
-/// negotiates TLS with: ss has no TLS there, and mihomo reads no server name
-/// for a socks5 proxy.
+/// negotiates TLS with.
 ///
 /// For vless/vmess both spellings are copied into the same destination key
 /// and the later insert is the one that survives, so the mapping renders
 /// `servername` over `sni`; that is the order listed here, which keeps a
 /// pinned row on the name the unpinned row of the same entry renders.
 ///
-/// For trojan/hysteria2 the mapping reads `sni` alone. `servername` is
-/// listed second as a fallback the mapping itself would drop, since it
-/// emits no name at all for such a row, reading it is deliberate, see
-/// [`carry_server_name`].
+/// For trojan/hysteria2 the mapping reads `sni` alone; `servername` is
+/// listed second as a fallback the mapping itself would drop, reading it
+/// is deliberate, see [`carry_server_name`].
 fn server_name_sources(scheme: Scheme) -> Option<(&'static str, &'static [&'static str])> {
     match scheme {
         Scheme::Vless | Scheme::Vmess => Some(("servername", &["servername", "sni"])),
         // AnyTLS is TLS to its server and meow reads `sni` alone, so it
-        // pins exactly like trojan.
+        // pins exactly like trojan
         Scheme::Trojan | Scheme::Hysteria2 | Scheme::AnyTls => {
             Some(("sni", &["sni", "servername"]))
         }
         // Snell carries no top-level server name: its obfs name lives in
-        // `obfs-opts.host`, which the Clash mapping emits untouched, and
-        // with no obfs there is nothing to pin at all.
+        // `obfs-opts.host`, which the Clash mapping emits untouched
         Scheme::Ss
         | Scheme::Socks5
         | Scheme::Naive
@@ -142,11 +303,23 @@ fn server_name_sources(scheme: Scheme) -> Option<(&'static str, &'static [&'stat
 /// `formats::clash` renders it: its own spelling, else the pre-pin host.
 /// A trojan/hysteria2 spelling only `servername` becomes `sni`, which the
 /// mapping would drop.
+///
+/// The name is only carried for entries that actually negotiate TLS: a
+/// carried `servername` is an SNI to the shared predicate, so pinning a
+/// plain-TCP vless/vmess would flip it to a TLS node (`tls: true`) and
+/// the T2 check would tunnel-test a plaintext proxy as TLS. The decision
+/// is [`fumox_core::params::wants_tls`], the same one `t1::check_kind`
+/// consults.
 fn carry_server_name(entry: &mut ProxyEntry, pre_pin_host: &str) {
     let Some((key, sources)) = server_name_sources(entry.scheme) else {
         return;
     };
     if pre_pin_host.parse::<std::net::IpAddr>().is_ok() {
+        return;
+    }
+    if matches!(entry.scheme, Scheme::Vless | Scheme::Vmess)
+        && !fumox_core::params::wants_tls(entry, &fumox_core::params::Blocks::of(entry))
+    {
         return;
     }
     let name = sources
@@ -163,44 +336,31 @@ fn carry_server_name(entry: &mut ProxyEntry, pre_pin_host: &str) {
         key: key.to_string(),
         value: name,
         known: true,
+        bare: false,
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fumox_core::models::{Param, ProxyEntry};
+    use fumox_core::models::{Param, ProxyEntry, Scheme};
 
-    fn row_from_entry(id: i64, entry: ProxyEntry) -> ProxyRow {
-        let known = serde_json::to_string(&entry.known_params_json()).unwrap();
-        ProxyRow {
+    /// An unpinned batch record: the entry dials its own host.
+    fn record(id: i64, entry: ProxyEntry) -> BatchRow {
+        BatchRow {
             id,
-            fingerprint: format!("fp{id}"),
-            scheme: entry.scheme.as_str().to_string(),
-            name: entry.name.clone(),
-            host: entry.host.clone(),
-            port: i64::from(entry.port),
-            credential: entry.credential.clone(),
-            params: Some(known),
-            unknown_params: None,
-            raw_line: None,
-            last_t2_failed_at: None,
-            geo_country: None,
-            geo_city: None,
-            geo_asn: None,
-            resolved_ip: None,
-            status: "alive".into(),
-            fail_count: 0,
-            last_checked_at: None,
-            last_alive_at: None,
-            quarantined_at: None,
-            ladder_at: None,
-            ladder_step: 0,
-            removed_at: None,
-            latency_ms: None,
-            speed_mbps: None,
-            created_at: 1,
-            updated_at: 1,
+            entry,
+            vetted: None,
+        }
+    }
+
+    /// A pinned batch record: the entry dials the vetted address instead
+    /// of its host.
+    fn pinned(id: i64, entry: ProxyEntry) -> BatchRow {
+        BatchRow {
+            id,
+            entry,
+            vetted: Some("203.0.113.10".parse().unwrap()),
         }
     }
 
@@ -221,17 +381,19 @@ mod tests {
                     key: (*k).into(),
                     value: (*v).into(),
                     known: true,
+                    bare: false,
                 })
                 .collect(),
             raw_path: String::new(),
             raw_line: String::new(),
+            canonical: None,
         }
     }
 
     #[test]
     fn generates_valid_yaml_with_expected_keys() {
         let rows = vec![
-            row_from_entry(
+            record(
                 1,
                 entry(
                     Scheme::Vless,
@@ -243,8 +405,8 @@ mod tests {
                     ],
                 ),
             ),
-            row_from_entry(2, entry(Scheme::Ss, "aes-256-gcm:secret", &[])),
-            row_from_entry(
+            record(2, entry(Scheme::Ss, "aes-256-gcm:secret", &[])),
+            record(
                 3,
                 entry(
                     Scheme::Trojan,
@@ -252,9 +414,9 @@ mod tests {
                     &[("sni", "t.example.com"), ("type", "ws"), ("path", "/ws")],
                 ),
             ),
-            row_from_entry(4, entry(Scheme::Hysteria2, "hy-pass", &[])),
-            row_from_entry(5, entry(Scheme::Socks5, "user:pw", &[])),
-            row_from_entry(
+            record(4, entry(Scheme::Hysteria2, "hy-pass", &[])),
+            record(5, entry(Scheme::Socks5, "user:pw", &[])),
+            record(
                 6,
                 entry(
                     Scheme::Vmess,
@@ -264,7 +426,9 @@ mod tests {
             ),
         ];
 
-        let (yaml, _) = generate(&rows, &std::collections::HashMap::new(), false).unwrap();
+        let yaml = generate(&rows, false, &SpeedPlan::empty(), "")
+            .unwrap()
+            .yaml;
         let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
         let proxies = parsed["proxies"].as_sequence().unwrap();
         assert_eq!(proxies.len(), 6);
@@ -276,7 +440,7 @@ mod tests {
         assert_eq!(vless["servername"].as_str(), Some("s.example.com"));
         assert_eq!(vless["reality-opts"]["public-key"].as_str(), Some("key"));
         // No `insecure` parameter on the entry: verification stays on, since
-        // T2 sends the credential through the tunnel.
+        // T2 sends the credential through the tunnel
         assert!(vless.get("skip-cert-verify").is_none());
 
         let ss = &proxies[1];
@@ -306,41 +470,187 @@ mod tests {
         assert_eq!(vmess["cipher"].as_str(), Some("aes-128-gcm"));
         assert_eq!(vmess["tls"].as_bool(), Some(true));
 
-        // Listener ports are disabled in the generated config.
         assert_eq!(parsed["port"].as_u64(), Some(0));
         assert_eq!(parsed["socks-port"].as_u64(), Some(0));
     }
 
+    /// A network meow-rs does not register (its delay endpoint answers 404
+    /// for such a name) keeps the row out of the batch config, while
+    /// `raw` — Xray's spelling of plain tcp — stays in without a network
+    /// key.
     #[test]
-    fn unsupported_schemes_are_skipped() {
-        assert!(is_supported(Scheme::Vless));
-        assert!(is_supported(Scheme::Hysteria2));
-        assert!(!is_supported(Scheme::Tuic));
-        assert!(!is_supported(Scheme::Mieru));
-        assert!(!is_supported(Scheme::Naive));
-
-        let rows = vec![row_from_entry(9, entry(Scheme::Tuic, "c", &[]))];
-        let (yaml, _) = generate(&rows, &std::collections::HashMap::new(), false).unwrap();
-        let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
-        assert!(parsed["proxies"].as_sequence().unwrap().is_empty());
+    fn a_network_the_engine_does_not_know_is_skipped() {
+        let rows = vec![
+            record(1, entry(Scheme::Vless, "uuid-1", &[("type", "kcp")])),
+            record(2, entry(Scheme::Vless, "uuid-2", &[("type", "raw")])),
+            record(3, entry(Scheme::Vless, "uuid-3", &[("type", "xhttp")])),
+        ];
+        let generated = generate(&rows, false, &SpeedPlan::empty(), "").unwrap();
+        assert_eq!(generated.included, vec![2, 3]);
+        let parsed: serde_norway::Value = serde_norway::from_str(&generated.yaml).unwrap();
+        let proxies = parsed["proxies"].as_sequence().unwrap();
+        assert_eq!(proxies.len(), 2);
+        assert!(proxies[0].get("network").is_none(), "{}", generated.yaml);
+        assert_eq!(proxies[1]["network"].as_str(), Some("xhttp"));
     }
 
-    /// T2 tunnels carry the proxy credential, so certificate verification
-    /// follows the entry's own setting instead of being forced off.
+    /// The reload document repeats the controller secret: meow-rs v0.30.0
+    /// refuses a reload that adds, changes or removes the YAML secret, so a
+    /// document without the key would be read as "the secret is gone" and
+    /// the whole batch would be refused.
     #[test]
-    fn skip_cert_verify_follows_the_entry_and_is_never_forced() {
+    fn the_generated_config_repeats_the_controller_secret() {
+        let rows = vec![record(1, entry(Scheme::Vless, "uuid-1", &[]))];
+        let yaml = generate(&rows, false, &SpeedPlan::empty(), "s3cr3t")
+            .unwrap()
+            .yaml;
+        let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(parsed["secret"].as_str(), Some("s3cr3t"));
+    }
+
+    /// An unauthenticated controller (an empty secret) must not grow a
+    /// `secret` key: the kernel's own secret is empty then, and the two
+    /// have to compare equal for the reload to be accepted.
+    #[test]
+    fn an_empty_controller_secret_is_left_out_of_the_document() {
+        let rows = vec![record(1, entry(Scheme::Vless, "uuid-1", &[]))];
+        let yaml = generate(&rows, false, &SpeedPlan::empty(), "")
+            .unwrap()
+            .yaml;
+        let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        assert!(parsed.get("secret").is_none(), "{yaml}");
+    }
+
+    #[test]
+    fn unsupported_schemes_are_skipped() {
+        // The core mapping decides: a scheme it cannot express yields no
+        // proxy definition
+        assert!(fumox_core::formats::clash::is_supported(Scheme::Vless));
+        assert!(fumox_core::formats::clash::is_supported(Scheme::Hysteria2));
+        assert!(!fumox_core::formats::clash::is_supported(Scheme::Tuic));
+        assert!(!fumox_core::formats::clash::is_supported(Scheme::Mieru));
+        assert!(!fumox_core::formats::clash::is_supported(Scheme::Naive));
+
+        let rows = vec![record(9, entry(Scheme::Tuic, "c", &[]))];
+        let generated = generate(&rows, false, &SpeedPlan::empty(), "").unwrap();
+        let yaml = generated.yaml;
+        let included = generated.included;
+        let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        assert!(parsed["proxies"].as_sequence().unwrap().is_empty());
+        assert!(
+            included.is_empty(),
+            "a skipped row must not be reported as included"
+        );
+    }
+
+    /// The engine refuses a config whose proxy carries no credential, so
+    /// the validator must name the missing field per scheme — and let an
+    /// anonymous socks5 (a valid spelling) and a complete ss entry pass.
+    #[test]
+    fn required_field_problem_names_the_missing_credential() {
+        assert_eq!(
+            required_field_problem(&entry(Scheme::Vless, "", &[])),
+            Some("missing uuid")
+        );
+        assert_eq!(
+            required_field_problem(&entry(Scheme::Vmess, "  ", &[])),
+            Some("missing uuid")
+        );
+        assert_eq!(
+            required_field_problem(&entry(Scheme::Trojan, "", &[])),
+            Some("missing password")
+        );
+        assert_eq!(
+            required_field_problem(&entry(Scheme::Hysteria2, "", &[])),
+            Some("missing password")
+        );
+        // ss carries `cipher:password`; either half missing is malformed
+        assert_eq!(
+            required_field_problem(&entry(Scheme::Ss, "aes-256-gcm:pw", &[])),
+            None
+        );
+        assert_eq!(
+            required_field_problem(&entry(Scheme::Ss, ":pw", &[])),
+            Some("missing cipher or password")
+        );
+        assert_eq!(
+            required_field_problem(&entry(Scheme::Ss, "noseparator", &[])),
+            Some("missing cipher or password")
+        );
+        // An anonymous socks5 is a valid node; a one-sided pair is not
+        assert_eq!(
+            required_field_problem(&entry(Scheme::Socks5, "", &[])),
+            None
+        );
+        assert_eq!(
+            required_field_problem(&entry(Scheme::Socks5, "user:", &[])),
+            Some("missing username or password")
+        );
+    }
+
+    /// AnyTLS and Snell have mapping arms, so both reach the engine config
+    /// and `included`; a pinned AnyTLS entry renders the `sni` meow's
+    /// anytls parser reads beside the pinned IP.
+    #[test]
+    fn anytls_and_snell_are_included_and_a_pinned_anytls_keeps_its_server_name() {
+        assert!(fumox_core::formats::clash::is_supported(Scheme::AnyTls));
+        assert!(fumox_core::formats::clash::is_supported(Scheme::Snell));
+
         let rows = vec![
-            row_from_entry(
+            pinned(1, entry(Scheme::AnyTls, "pw", &[])),
+            record(2, entry(Scheme::Snell, "psk", &[])),
+        ];
+        let generated = generate(&rows, false, &SpeedPlan::empty(), "").unwrap();
+        let yaml = generated.yaml;
+        let included = generated.included;
+        assert_eq!(included, vec![1, 2]);
+        let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        let proxies = parsed["proxies"].as_sequence().unwrap();
+        assert_eq!(proxies.len(), 2);
+
+        let anytls = &proxies[0];
+        assert_eq!(anytls["type"].as_str(), Some("anytls"));
+        assert_eq!(
+            anytls["server"].as_str(),
+            Some("203.0.113.10"),
+            "the record dials the vetted address"
+        );
+        assert_eq!(
+            anytls["sni"].as_str(),
+            Some("h.example.com"),
+            "the pre-pin host must survive as the server name: {yaml}"
+        );
+
+        assert_eq!(proxies[1]["type"].as_str(), Some("snell"));
+        assert_eq!(proxies[1]["psk"].as_str(), Some("psk"));
+    }
+
+    /// The insecure parameters (`insecure`, `allowInsecure`,
+    /// `allow_insecure`, `skip-cert-verify`) ride in from an untrusted
+    /// feed: T2 must not tunnel-test with verification off just because
+    /// the entry asked to, so the config carries no `skip-cert-verify` key
+    /// at all.
+    #[test]
+    fn skip_cert_verify_is_not_carried_from_the_entry_params() {
+        let rows = vec![
+            record(
                 1,
                 entry(Scheme::Trojan, "pass", &[("sni", "t.example.com")]),
             ),
-            row_from_entry(2, entry(Scheme::Trojan, "pass", &[("insecure", "1")])),
-            row_from_entry(
+            record(2, entry(Scheme::Trojan, "pass", &[("insecure", "1")])),
+            record(
                 3,
                 entry(Scheme::Trojan, "pass", &[("skip-cert-verify", "true")]),
             ),
+            record(
+                4,
+                entry(Scheme::Trojan, "pass", &[("allowInsecure", "true")]),
+            ),
+            record(5, entry(Scheme::Trojan, "pass", &[("allow_insecure", "1")])),
         ];
-        let (yaml, _) = generate(&rows, &std::collections::HashMap::new(), false).unwrap();
+        let yaml = generate(&rows, false, &SpeedPlan::empty(), "")
+            .unwrap()
+            .yaml;
         let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
         let proxies = parsed["proxies"].as_sequence().unwrap();
 
@@ -348,18 +658,21 @@ mod tests {
             proxies[0].get("skip-cert-verify").is_none(),
             "verification must stay on for an entry that did not ask to skip it"
         );
-        assert_eq!(proxies[1]["skip-cert-verify"].as_bool(), Some(true));
-        assert_eq!(proxies[2]["skip-cert-verify"].as_bool(), Some(true));
+        for (index, proxy) in proxies.iter().enumerate() {
+            assert!(
+                proxy.get("skip-cert-verify").is_none(),
+                "row {index} must not carry the feed's insecure toggle: {yaml}"
+            );
+        }
     }
 
-    /// Single-row batch + pin map mapping the row's host to a vetted IP:
-    /// the emitted `server` must be the pinned IP literal, and any
-    /// `sni`/`servername` on the entry must remain the original hostname
+    /// A pinned batch renders the vetted IP as `server`; any
+    /// `sni`/`servername` on the entry remains the original hostname
     /// (mihomo's TLS handshake reads SNI from those params, not from
     /// `server`).
     #[test]
     fn generates_yaml_with_pinned_ip_overrides_server() {
-        let rows = vec![row_from_entry(
+        let rows = vec![pinned(
             1,
             entry(
                 Scheme::Vless,
@@ -367,13 +680,10 @@ mod tests {
                 &[("security", "tls"), ("sni", "real.example.com")],
             ),
         )];
-        let mut pins = std::collections::HashMap::new();
-        pins.insert(
-            "h.example.com".to_string(),
-            "203.0.113.10".parse::<std::net::IpAddr>().unwrap(),
-        );
 
-        let (yaml, included) = generate(&rows, &pins, false).unwrap();
+        let generated = generate(&rows, false, &SpeedPlan::empty(), "").unwrap();
+        let yaml = generated.yaml;
+        let included = generated.included;
         assert_eq!(included, vec![1]);
         let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
         let proxy = &parsed["proxies"].as_sequence().unwrap()[0];
@@ -381,66 +691,57 @@ mod tests {
         assert_eq!(proxy["servername"].as_str(), Some("real.example.com"));
     }
 
-    /// Empty pin map → `server` keeps the original hostname verbatim,
-    /// matching today's behavior for any operator who hasn't enabled T2
-    /// IP pinning via the vetted-address path.
+    /// No vetted address: `server` keeps the original hostname verbatim.
     #[test]
     fn generates_yaml_with_empty_pin_keeps_original_host() {
-        let rows = vec![row_from_entry(
+        let rows = vec![record(
             1,
             entry(Scheme::Trojan, "pass", &[("sni", "t.example.com")]),
         )];
-        let (yaml, _) = generate(&rows, &std::collections::HashMap::new(), false).unwrap();
+        let yaml = generate(&rows, false, &SpeedPlan::empty(), "")
+            .unwrap()
+            .yaml;
         let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
         let proxy = &parsed["proxies"].as_sequence().unwrap()[0];
         assert_eq!(proxy["server"].as_str(), Some("h.example.com"));
     }
 
-    /// Two rows sharing a hostname with one pin map entry → both YAML
-    /// entries use the pinned IP. This is the documented overwrite
-    /// semantic: the probe batch is already id-deduplicated upstream, so
-    /// two rows sharing a hostname is by definition the same operator
-    /// intent for the same vetted IP.
+    /// Two rows sharing a hostname both use the same vetted address: the
+    /// batch is id-deduplicated upstream, so two rows on one host are by
+    /// definition the same operator intent for the same vetted IP.
     #[test]
     fn two_rows_same_host_use_the_same_pin() {
         let rows = vec![
-            row_from_entry(1, entry(Scheme::Vless, "uuid-1", &[])),
-            row_from_entry(2, entry(Scheme::Trojan, "pw", &[])),
+            pinned(1, entry(Scheme::Vless, "uuid-1", &[])),
+            pinned(2, entry(Scheme::Trojan, "pw", &[])),
         ];
-        let mut pins = std::collections::HashMap::new();
-        pins.insert(
-            "h.example.com".to_string(),
-            "203.0.113.10".parse::<std::net::IpAddr>().unwrap(),
-        );
 
-        let (yaml, _) = generate(&rows, &pins, false).unwrap();
+        let yaml = generate(&rows, false, &SpeedPlan::empty(), "")
+            .unwrap()
+            .yaml;
         let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
         let proxies = parsed["proxies"].as_sequence().unwrap();
         assert_eq!(proxies[0]["server"].as_str(), Some("203.0.113.10"));
         assert_eq!(proxies[1]["server"].as_str(), Some("203.0.113.10"));
     }
 
-    /// A pinned TLS entry with no `sni`/`servername` of its own, the shape
-    /// of a plain `trojan://pass@real.example.com:443` feed line, used to
-    /// be emitted as `server: <vetted ip>` and nothing else, so mihomo had
-    /// no name to verify the certificate against while verification itself
-    /// stayed on (T2 never forces `skip-cert-verify`). The pre-pin hostname
-    /// has to travel along as the server name, per scheme key.
+    /// A pinned TLS entry with no `sni`/`servername` of its own (a plain
+    /// `trojan://pass@real.example.com:443` feed line) must carry the
+    /// pre-pin hostname along as the server name, per scheme key:
+    /// verification stays on (T2 never forces `skip-cert-verify`), so
+    /// mihomo needs a name to verify the certificate against.
     #[test]
     fn pinning_keeps_a_tls_server_name_for_a_bare_entry() {
         let rows = vec![
-            row_from_entry(1, entry(Scheme::Trojan, "pass", &[])),
-            row_from_entry(2, entry(Scheme::Vless, "uuid", &[("security", "tls")])),
-            row_from_entry(3, entry(Scheme::Vmess, "uuid", &[("security", "tls")])),
-            row_from_entry(4, entry(Scheme::Hysteria2, "pw", &[])),
+            pinned(1, entry(Scheme::Trojan, "pass", &[])),
+            pinned(2, entry(Scheme::Vless, "uuid", &[("security", "tls")])),
+            pinned(3, entry(Scheme::Vmess, "uuid", &[("security", "tls")])),
+            pinned(4, entry(Scheme::Hysteria2, "pw", &[])),
         ];
-        let mut pins = std::collections::HashMap::new();
-        pins.insert(
-            "h.example.com".to_string(),
-            "203.0.113.10".parse::<std::net::IpAddr>().unwrap(),
-        );
 
-        let (yaml, included) = generate(&rows, &pins, false).unwrap();
+        let generated = generate(&rows, false, &SpeedPlan::empty(), "").unwrap();
+        let yaml = generated.yaml;
+        let included = generated.included;
         assert_eq!(included, vec![1, 2, 3, 4]);
         let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
         let proxies = parsed["proxies"].as_sequence().unwrap();
@@ -463,16 +764,14 @@ mod tests {
 
     /// Pinning supplies a server name the entry is missing; it must never
     /// re-rank or shadow the one the entry already renders. The unpinned
-    /// render is the reference: the shared mapping copies `sni` and then
-    /// `servername` into the same `servername` key, the later insert wins,
-    /// and an empty value is not copied at all. Both renderings of the same
-    /// row have to agree on the name, or the pin silently changes which
-    /// certificate gets verified.
+    /// render is the reference: both renderings of the same row have to
+    /// agree on the name, or the pin silently changes which certificate
+    /// gets verified.
     #[test]
     fn pinning_never_re_ranks_the_entry_server_name() {
         // (scheme, params, the key `formats::clash` renders the name under)
         let cases: Vec<ServerNameCase> = vec![
-            // Both spellings: `servername` is the one the mapping keeps.
+            // Both spellings: `servername` is the one the mapping keeps
             (
                 Scheme::Vless,
                 vec![
@@ -483,7 +782,7 @@ mod tests {
                 "servername",
             ),
             // An empty `sni` is not copied by the mapping, so `servername`
-            // is the rendered name.
+            // is the rendered name
             (
                 Scheme::Vless,
                 vec![
@@ -493,7 +792,7 @@ mod tests {
                 ],
                 "servername",
             ),
-            // Only one spelling: it is the rendered name, whatever its key.
+            // Only one spelling: it is the rendered name, whatever its key
             (
                 Scheme::Vless,
                 vec![("security", "tls"), ("sni", "sni.example.com")],
@@ -507,21 +806,23 @@ mod tests {
             (Scheme::Trojan, vec![("sni", "sni.example.com")], "sni"),
         ];
 
-        let rows: Vec<ProxyRow> = cases
+        let plain: Vec<BatchRow> = cases
             .iter()
             .enumerate()
-            .map(|(i, (scheme, params, _))| {
-                row_from_entry(i as i64 + 1, entry(*scheme, "c", params))
-            })
+            .map(|(i, (scheme, params, _))| record(i as i64 + 1, entry(*scheme, "c", params)))
             .collect();
-        let mut pins = std::collections::HashMap::new();
-        pins.insert(
-            "h.example.com".to_string(),
-            "203.0.113.10".parse::<std::net::IpAddr>().unwrap(),
-        );
+        let pinned_rows: Vec<BatchRow> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, (scheme, params, _))| pinned(i as i64 + 1, entry(*scheme, "c", params)))
+            .collect();
 
-        let (plain, _) = generate(&rows, &std::collections::HashMap::new(), false).unwrap();
-        let (pinned, _) = generate(&rows, &pins, false).unwrap();
+        let plain = generate(&plain, false, &SpeedPlan::empty(), "")
+            .unwrap()
+            .yaml;
+        let pinned = generate(&pinned_rows, false, &SpeedPlan::empty(), "")
+            .unwrap()
+            .yaml;
         let plain: serde_norway::Value = serde_norway::from_str(&plain).unwrap();
         let pinned: serde_norway::Value = serde_norway::from_str(&pinned).unwrap();
         let plain = plain["proxies"].as_sequence().unwrap();
@@ -551,15 +852,14 @@ mod tests {
     /// at all (the mapping reads `sni` for those two schemes and nothing
     /// else), and the pin turns that spelling into the `sni` mihomo reads,
     /// so the certificate is verified against a name instead of the IP.
-    /// This is the exception [`carry_server_name`] documents.
     #[test]
     fn pinning_supplies_a_sni_the_mapping_would_drop() {
-        let rows = vec![
-            row_from_entry(
+        let plain = vec![
+            record(
                 1,
                 entry(Scheme::Trojan, "pass", &[("servername", "cdn.example.com")]),
             ),
-            row_from_entry(
+            record(
                 2,
                 entry(
                     Scheme::Hysteria2,
@@ -568,14 +868,27 @@ mod tests {
                 ),
             ),
         ];
-        let mut pins = std::collections::HashMap::new();
-        pins.insert(
-            "h.example.com".to_string(),
-            "203.0.113.10".parse::<std::net::IpAddr>().unwrap(),
-        );
+        let pinned_rows = vec![
+            pinned(
+                1,
+                entry(Scheme::Trojan, "pass", &[("servername", "cdn.example.com")]),
+            ),
+            pinned(
+                2,
+                entry(
+                    Scheme::Hysteria2,
+                    "pw",
+                    &[("servername", "cdn.example.com")],
+                ),
+            ),
+        ];
 
-        let (plain, _) = generate(&rows, &std::collections::HashMap::new(), false).unwrap();
-        let (pinned, _) = generate(&rows, &pins, false).unwrap();
+        let plain = generate(&plain, false, &SpeedPlan::empty(), "")
+            .unwrap()
+            .yaml;
+        let pinned = generate(&pinned_rows, false, &SpeedPlan::empty(), "")
+            .unwrap()
+            .yaml;
         let plain: serde_norway::Value = serde_norway::from_str(&plain).unwrap();
         let pinned: serde_norway::Value = serde_norway::from_str(&pinned).unwrap();
         let plain = plain["proxies"].as_sequence().unwrap();
@@ -597,16 +910,67 @@ mod tests {
     /// serialized exactly as it was.
     #[test]
     fn pinning_an_ip_literal_host_does_not_invent_a_server_name() {
-        let mut row = row_from_entry(1, entry(Scheme::Trojan, "pass", &[]));
-        row.host = "203.0.113.10".into();
-        let mut pins = std::collections::HashMap::new();
-        pins.insert("203.0.113.10".to_string(), "203.0.113.10".parse().unwrap());
+        let mut ip_entry = entry(Scheme::Trojan, "pass", &[]);
+        ip_entry.host = "203.0.113.10".into();
+        let rows = vec![pinned(1, ip_entry)];
 
-        let (yaml, _) = generate(&[row], &pins, false).unwrap();
+        let yaml = generate(&rows, false, &SpeedPlan::empty(), "")
+            .unwrap()
+            .yaml;
         let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
         let proxy = &parsed["proxies"].as_sequence().unwrap()[0];
         assert_eq!(proxy["server"].as_str(), Some("203.0.113.10"));
         assert!(proxy.get("sni").is_none(), "{yaml}");
+    }
+
+    /// A pinned entry that does not negotiate TLS must not grow a server
+    /// name: a carried `servername` is an SNI to the shared predicate, so
+    /// the pin would flip a plain-TCP vless/vmess to a TLS node. The
+    /// decision is `params::wants_tls`, the same one `t1::check_kind`
+    /// asks; an entry that really negotiates TLS keeps its `servername`.
+    #[test]
+    fn pinning_a_plain_tcp_entry_does_not_invent_a_server_name() {
+        let rows = vec![
+            pinned(1, entry(Scheme::Vless, "uuid", &[("security", "none")])),
+            pinned(2, entry(Scheme::Vless, "uuid", &[])),
+            pinned(3, entry(Scheme::Vmess, "uuid", &[("tls", "false")])),
+            pinned(
+                4,
+                entry(
+                    Scheme::Vless,
+                    "uuid",
+                    &[("security", "tls"), ("sni", "s.example.com")],
+                ),
+            ),
+        ];
+
+        let yaml = generate(&rows, false, &SpeedPlan::empty(), "")
+            .unwrap()
+            .yaml;
+        let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        let proxies = parsed["proxies"].as_sequence().unwrap();
+        for (index, proxy) in proxies.iter().enumerate().take(3) {
+            assert_eq!(
+                proxy["server"].as_str(),
+                Some("203.0.113.10"),
+                "row {index} is pinned"
+            );
+            assert_eq!(
+                proxy.get("tls"),
+                None,
+                "row {index} must stay plain TCP: {yaml}"
+            );
+            assert!(
+                proxy.get("servername").is_none() && proxy.get("sni").is_none(),
+                "row {index} must not grow a server name: {yaml}"
+            );
+        }
+        assert_eq!(proxies[3]["tls"].as_bool(), Some(true));
+        assert_eq!(
+            proxies[3]["servername"].as_str(),
+            Some("s.example.com"),
+            "a TLS entry keeps its server name: {yaml}"
+        );
     }
 
     /// `ipv6` rides into the rendered config: meow-rs 0.22.0 made the key
@@ -614,15 +978,102 @@ mod tests {
     /// "IPv4 only" no matter what `[meow].ipv6` says.
     #[test]
     fn ipv6_flag_is_rendered_explicitly() {
-        let rows = vec![row_from_entry(7, entry(Scheme::Vless, "uuid-7", &[]))];
-        let pins = std::collections::HashMap::new();
+        let rows = vec![record(7, entry(Scheme::Vless, "uuid-7", &[]))];
 
-        let (off, _) = generate(&rows, &pins, false).unwrap();
-        let (on, _) = generate(&rows, &pins, true).unwrap();
+        let off = generate(&rows, false, &SpeedPlan::empty(), "")
+            .unwrap()
+            .yaml;
+        let on = generate(&rows, true, &SpeedPlan::empty(), "").unwrap().yaml;
         let off: serde_norway::Value = serde_norway::from_str(&off).unwrap();
         let on: serde_norway::Value = serde_norway::from_str(&on).unwrap();
 
         assert_eq!(off["ipv6"].as_bool(), Some(false));
         assert_eq!(on["ipv6"].as_bool(), Some(true));
+    }
+
+    /// The engine reports its measurement listeners with ephemeral ports;
+    /// only the `fumox-measure-*` names are lanes, sorted by port and
+    /// capped at the cap the batch needs.
+    #[test]
+    fn measurement_ports_filters_sorts_and_caps() {
+        use crate::meow::MeowListener;
+        let listeners = vec![
+            MeowListener {
+                name: "other".into(),
+                port: 9090,
+            },
+            MeowListener {
+                name: "fumox-measure-3".into(),
+                port: 41003,
+            },
+            MeowListener {
+                name: "fumox-measure-0".into(),
+                port: 41000,
+            },
+            MeowListener {
+                name: "fumox-measure-1".into(),
+                port: 41001,
+            },
+        ];
+        assert_eq!(
+            measurement_ports(&listeners, 2).unwrap(),
+            vec![41000, 41001]
+        );
+        assert_eq!(
+            measurement_ports(&listeners, 3).unwrap(),
+            vec![41000, 41001, 41003]
+        );
+        // Asking for more lanes than the engine declared is an error, not
+        // an empty plan that would silently skip measurements
+        assert!(measurement_ports(&listeners, 4).is_err());
+    }
+
+    /// The speed plan renders one `IN-PORT` rule per due row, in lane
+    /// order, capped at the number of discovered listeners; a row the core
+    /// mapping skipped gets no lane, and a non-due row gets none either.
+    #[test]
+    fn speed_plan_pins_due_rows_with_in_port_rules() {
+        let rows = vec![
+            record(1, entry(Scheme::Vless, "uuid-1", &[])),
+            record(2, entry(Scheme::Trojan, "pw-2", &[])),
+            record(3, entry(Scheme::Ss, "aes-256-gcm:pw", &[])),
+            record(4, entry(Scheme::Tuic, "skipped-by-mapping", &[])),
+        ];
+        let mut due = std::collections::HashSet::new();
+        due.insert(1);
+        due.insert(2);
+        due.insert(3);
+        due.insert(4);
+        let plan = SpeedPlan {
+            due,
+            ports: vec![41001, 41002],
+        };
+
+        let generated = generate(&rows, false, &plan, "").unwrap();
+        // Lane order follows the batch order of the included rows: 1 and 2
+        // fit under the cap, 3 stays due but lane-less, 4 is not even in
+        // the config
+        assert_eq!(generated.speed_lanes, vec![(1, 41001), (2, 41002)]);
+        assert_eq!(generated.included, vec![1, 2, 3]);
+
+        let parsed: serde_norway::Value = serde_norway::from_str(&generated.yaml).unwrap();
+        // No listeners are rendered: they are a startup snapshot in meow-rs
+        assert!(parsed.get("listeners").is_none());
+        let rules = parsed["rules"].as_sequence().unwrap();
+        assert_eq!(rules.len(), 3);
+        assert_eq!(rules[0].as_str(), Some("IN-PORT,41001,fumox-1"));
+        assert_eq!(rules[1].as_str(), Some("IN-PORT,41002,fumox-2"));
+        assert_eq!(rules[2].as_str(), Some("MATCH,DIRECT"));
+    }
+
+    /// No due rows (speed disabled or everything fresh): no `IN-PORT`
+    /// rules at all, the config stays exactly the delay-only shape.
+    #[test]
+    fn an_empty_speed_plan_renders_no_pin_rules() {
+        let rows = vec![record(1, entry(Scheme::Vless, "uuid-1", &[]))];
+        let generated = generate(&rows, false, &SpeedPlan::empty(), "").unwrap();
+        assert!(generated.speed_lanes.is_empty());
+        let parsed: serde_norway::Value = serde_norway::from_str(&generated.yaml).unwrap();
+        assert_eq!(parsed["rules"][0].as_str(), Some("MATCH,DIRECT"));
     }
 }

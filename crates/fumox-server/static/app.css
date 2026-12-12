@@ -2,8 +2,11 @@
    No framework, no CDN: the interface must work offline.
 
    Day/night themes: every color goes through a CSS custom property; the
-   server renders the chosen theme as <html data-theme="light|dark"> and
-   the palette flips below. The topbar stays dark navy in both themes. */
+   server renders the chosen theme as <html data-theme="auto|light|dark">
+   and the palette flips below. `auto` (the default, no explicit choice
+   yet) follows the OS setting through the `prefers-color-scheme` media
+   query right under the dark block. The topbar stays dark navy in both
+   themes. */
 
 :root {
   color-scheme: light;
@@ -52,11 +55,19 @@
   --topbar-link: #c3cbdc;
   --topbar-hover: rgba(255, 255, 255, 0.08);
   --topbar-active: rgba(255, 255, 255, 0.14);
+  /* SSE status dot on the dark topbar: live and stale. Fixed values in
+     both themes (like the topbar itself), not the --ok/--warn pairs. */
+  --topbar-ok: #4cc38a;
+  --topbar-warn: #d9a441;
   /* switchers (language/theme) outside the topbar, login screen */
   --switch-text: #5a6478;
   --switch-hover: rgba(20, 32, 58, 0.06);
   --switch-active-bg: rgba(20, 32, 58, 0.1);
   --switch-active-text: #14203a;
+  /* Clearance the sticky topbar needs above a focused or
+     program-scrolled control (52px bar + margin). The 1300px media
+     query re-declares it for the wrapped two-row topbar. */
+  --scroll-offset: 64px;
   font-size: 15px;
 }
 
@@ -97,10 +108,68 @@
   --switch-active-text: #ffffff;
 }
 
+/* No explicit choice (`auto`, the default): follow the OS setting. The
+   dark palette repeats the `[data-theme="dark"]` block above verbatim —
+   CSS has no mixins and the panel has no build step, one duplicated
+   block is the cheaper evil; keep the two in sync. The selector matches
+   `data-theme="auto"` and a missing attribute; re-matching an explicit
+   `dark` is harmless (same values). */
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #12151c;
+    --panel: #1a1f28;
+    --border: #2a3140;
+    --border-strong: #6f7a8e;
+    --text: #e7eaf0;
+    --muted: #98a1b3;
+    --accent: #7aa2f7;
+    --accent-hover: #97b5f9;
+    --on-accent: #14203a;
+    --danger: #ef8a90;
+    --danger-bg: #3a2226;
+    --ok: #4cc38a;
+    --ok-bg: #1d3229;
+    --warn: #d9a441;
+    --warn-bg: #362c1a;
+    --info-bg: #22304d;
+    --ready: #a78bfa;
+    --ready-bg: #2a2236;
+    --code-bg: #232936;
+    --shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+    --th-bg: #202634;
+    --row-hover: #1f2530;
+    --badge-neutral-bg: #2a3140;
+    --input-bg: #141821;
+    --focus-ring: #7aa2f7;
+    --btn-bg: #1f2530;
+    --btn-hover: #262e3d;
+    --toast-bg: #2a3140;
+    --toast-text: #e7eaf0;
+    --switch-text: #98a1b3;
+    --switch-hover: rgba(255, 255, 255, 0.08);
+    --switch-active-bg: rgba(255, 255, 255, 0.14);
+    --switch-active-text: #ffffff;
+  }
+}
+
 * { box-sizing: border-box; }
 /* An author `display` outranks the UA stylesheet's `[hidden]`, so the
    attribute silently stopped working (rule counters showed "0"). */
 [hidden] { display: none !important; }
+
+/* Clickable form controls and the labels wired to them, once in the
+   base layer: a label or select that acts on click must promise it
+   with the pointer cursor, not the default arrow (labels of the
+   settings checkboxes, the filters, the source and profile forms, the
+   pipeline tri-state radios). A disabled control cannot act: it keeps
+   the arrow with the not-allowed slash, a pointer would promise a
+   click the control can never deliver (a read-only deployment
+   disables the whole settings form through its fieldset). */
+label[for], select, input[type="checkbox"], input[type="radio"] { cursor: pointer; }
+select:disabled, input[type="checkbox"]:disabled, input[type="radio"]:disabled {
+  cursor: not-allowed;
+}
 
 body {
   margin: 0;
@@ -118,6 +187,10 @@ body {
 
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
+/* Pressed feedback for every link, once here in the base layer: the
+   controls that light up on hover must also answer the click itself
+   (status-count and badge links carry their own :active on top). */
+a:active { opacity: 0.7; }
 
 /* layout */
 
@@ -144,6 +217,7 @@ a:hover { text-decoration: underline; }
   white-space: nowrap;
 }
 .topbar nav a:hover { background: var(--topbar-hover); text-decoration: none; }
+.topbar nav a:active { background: var(--topbar-active); }
 .topbar nav a.active { background: var(--topbar-active); color: var(--topbar-brand); }
 .topbar .spacer { flex: 1; }
 .topbar form.inline { margin: 0; }
@@ -165,26 +239,35 @@ a:hover { text-decoration: underline; }
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: #d9a441;
+  background: var(--topbar-warn);
 }
-.sse-status[data-state="live"]::before { background: #4cc38a; }
-.sse-status[data-state="stale"]::before { background: #d9a441; }
+.sse-status[data-state="live"]::before { background: var(--topbar-ok); }
+.sse-status[data-state="stale"]::before { background: var(--topbar-warn); }
 
-/* language/theme switchers (topbar: dark context, login box: page context) */
-.lang-switch { display: inline-flex; gap: 2px; }
+/* language/theme switchers (topbar: dark context, login box: page context).
+   The topbar switchers are POST forms (the setters are CSRF-protected
+   POSTs, see admin::router); the login screen keeps plain links. The
+   button rules reset the UA chrome so a button reads as the link it
+   replaced. */
+.lang-switch { display: inline-flex; gap: 2px; margin: 0; }
 /* Theme icons (sun/moon, inline SVG, no icon font: offline-safe) are
    shown only on very narrow screens, where the text labels would push
    the logout button off the first topbar row (see the 480px block). */
-.lang-switch a .theme-icon { display: none; }
-.lang-switch a {
+.lang-switch button .theme-icon { display: none; }
+.lang-switch button {
+  appearance: none;
+  background: none;
+  border: 0;
+  font: inherit;
+  cursor: pointer;
   color: var(--topbar-link);
   font-size: 12px;
   padding: 4px 8px;
   border-radius: 6px;
   white-space: nowrap;
 }
-.lang-switch a:hover { background: var(--topbar-hover); text-decoration: none; }
-.lang-switch a.active { background: var(--topbar-active); color: var(--topbar-brand); }
+.lang-switch button:hover { background: var(--topbar-hover); text-decoration: none; }
+.lang-switch button.active { background: var(--topbar-active); color: var(--topbar-brand); }
 .lang-switch.login-lang a { color: var(--switch-text); }
 .lang-switch.login-lang a:hover { background: var(--switch-hover); text-decoration: none; }
 .lang-switch.login-lang a.active { background: var(--switch-active-bg); color: var(--switch-active-text); }
@@ -206,7 +289,13 @@ a:hover { text-decoration: underline; }
 .grid.cols-3 { grid-template-columns: repeat(3, 1fr); }
 .grid.cols-4 { grid-template-columns: repeat(4, 1fr); }
 @media (max-width: 900px) {
-  .grid.cols-2, .grid.cols-3, .grid.cols-4 { grid-template-columns: 1fr; }
+  .grid.cols-2, .grid.cols-3 { grid-template-columns: 1fr; }
+  /* The middle band of the width range: the four-column stat grids do
+     not jump straight from four columns to one. Two by two keeps the
+     cards at a readable width while the viewport is between the phone
+     breakpoint and the desktop grid; the phone breakpoint below stacks
+     them into a single column. */
+  .grid.cols-4 { grid-template-columns: 1fr 1fr; }
 }
 /* Long unbreakable content shrinks the panel, never the grid columns. */
 .grid > * { min-width: 0; }
@@ -311,6 +400,10 @@ table.data td.rank { white-space: nowrap; }
    The word stays whole and .table-scroll takes the width instead. */
 table.data td > a { overflow-wrap: normal; }
 table.data .truncate { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The order cell of the source-composition table (profile form): the
+   number input stays narrow enough not to stretch its column. Replaces
+   an inline width style, so the rule lives with the other table rules. */
+table.data input.order-pos { width: 80px; }
 /* Truncated source link inside a table cell (dashboard, fetch journal):
    same effect as .truncate, but as a class instead of an inline style. */
 .cell-link {
@@ -362,6 +455,9 @@ table.data td.mono.cell-wrap { white-space: normal; }
    leave a dead gap before the counter column. */
 table.data.failures td.cell-wrap { max-width: none; }
 table.data td.addr { overflow-wrap: anywhere; white-space: normal; }
+/* The Egress cell carries a country flag/code and a CF datacenter on one
+   line; a squeezed table must scroll, not split "SFO" or "US" mid-token. */
+table.data td.egress { white-space: nowrap; }
 /* Probe quarantine queue: the address is an atomic inline box; under
    width pressure it drops to its own line whole instead of splitting
    "9.9.9.9:" / "8388" at the <wbr>. A box wider than the cell (long
@@ -370,6 +466,9 @@ table.data td.addr { overflow-wrap: anywhere; white-space: normal; }
 /* Status and error-class badges never break across lines, a wrapped
    "http_server" would change the row height and shift the table. */
 table.data .badge { white-space: nowrap; }
+/* Compact status column: the emoji carries the colour, the badge keeps
+   the same palette; the accessible name lives in title/aria-label. */
+table.data .status-icon { font-size: 15px; line-height: 1; padding: 3px 5px; }
 
 /* Local-time timestamps (base.html rewrites <time class="ts"> into the
    user's timezone): keep date and time on one line, never mid-cell wrap. */
@@ -384,6 +483,11 @@ time.ts { white-space: nowrap; }
   font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
+  /* Neutral fallback: a badge whose class has no rule below (a new
+     ErrorClass variant, an unmodelled status) still renders readable
+     instead of transparent-on-transparent. */
+  background: var(--badge-neutral-bg);
+  color: var(--muted);
 }
 .badge.alive { background: var(--ok-bg); color: var(--ok); }
 .badge.ready { background: var(--ready-bg); color: var(--ready); }
@@ -393,9 +497,14 @@ time.ts { white-space: nowrap; }
 .badge.on { background: var(--ok-bg); color: var(--ok); }
 .badge.off { background: var(--badge-neutral-bg); color: var(--muted); }
 .badge.error { background: var(--danger-bg); color: var(--danger); }
+/* Error-class badges: one rule per ErrorClass variant (fumox-core
+   models::ErrorClass) — keep this block in sync when the enum grows.
+   `storage` is not an upstream failure (the feed was fine, the write
+   failed), so it renders neutral like `.off`, not alarming. */
 .badge.network, .badge.http_server { background: var(--warn-bg); color: var(--warn); }
 .badge.http_client { background: var(--danger-bg); color: var(--danger); }
 .badge.parse_error { background: var(--info-bg); color: var(--accent); }
+.badge.storage { background: var(--badge-neutral-bg); color: var(--muted); }
 .badge.neutral { background: var(--badge-neutral-bg); color: var(--muted); }
 
 /* forms */
@@ -435,6 +544,9 @@ form.stack { max-width: 760px; }
 .check-row { display: flex; align-items: center; gap: 8px; }
 .check-row input { width: auto; }
 .check-row label { margin: 0; font-weight: 500; }
+/* Status filter options use the same colour vocabulary as the list
+   badges; the class comes from the status value, never from user text. */
+.check-row label.filter-status { font-size: 11.5px; padding: 2px 8px; cursor: pointer; }
 
 fieldset {
   border: 1px solid var(--border);
@@ -443,6 +555,15 @@ fieldset {
   padding: 12px 16px 16px;
 }
 legend { font-weight: 600; font-size: 14px; padding: 0 6px; }
+
+/* The settings editor wraps its panes in a fieldset only to carry the
+   `disabled` attribute of a read-only deployment. The panes bring their
+   own panels, so the fieldset chrome would double the frames. */
+fieldset.settings-panes {
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
 
 .form-actions { display: flex; gap: 10px; margin-top: 18px; align-items: center; flex-wrap: wrap; }
 
@@ -500,14 +621,29 @@ input.tab-input {
   align-items: center;
 }
 .tabs label:hover { color: var(--text); }
+/* Marker on a tab whose pane holds a validation error: the pane that
+   opens is the one with the first error, but a second broken pane has
+   to say so too, otherwise its message stays hidden behind the tab. */
+.tab-error {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 700;
+  color: var(--on-accent);
+  background: var(--danger);
+}
 /* Global keyboard focus ring for interactive elements that have hover/active
    state rules but no explicit focus-visible. :where() keeps specificity at
    zero so the per-element hover/active styling keeps priority when not
    focused. */
 :where(.btn,
        .btn.primary, .btn.danger,
+       .toast-close,
        .topbar nav a,
-       .lang-switch a, .lang-switch.login-lang a,
+       .lang-switch button, .lang-switch.login-lang a,
        .pagination a, .pagination span.page):focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
@@ -545,6 +681,14 @@ input.tab-input {
 #pedtab-output:checked ~ #pedtab-output-pane {
   display: block;
 }
+/* The settings panes sit inside the fieldset that carries the read-only
+   `disabled`, so they are not siblings of the radio that drives them and
+   the general sibling combinator above cannot reach them. */
+#tab-server:checked ~ fieldset.settings-panes #pane-server,
+#tab-probe:checked ~ fieldset.settings-panes #pane-probe,
+#tab-shared:checked ~ fieldset.settings-panes #pane-shared {
+  display: block;
+}
 
 /* Token rotate form under the endpoints table (import page): the
    same row-of-controls pattern as .form-actions, but attached to the
@@ -566,12 +710,17 @@ input.tab-input {
   white-space: nowrap;
 }
 .btn:hover { background: var(--btn-hover); text-decoration: none; }
+/* Pressed: distinct from hover (the same fill plus a 1px drop), so a
+   click registers even when the pointer never leaves the button. */
+.btn:active { background: var(--btn-hover); transform: translateY(1px); }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .btn.primary:hover { background: var(--accent-hover); }
+.btn.primary:active { background: var(--accent-hover); transform: translateY(1px); }
 .btn.danger { color: var(--danger); border-color: var(--danger); }
 .btn.danger:hover { background: var(--danger-bg); }
+.btn.danger:active { background: var(--danger-bg); transform: translateY(1px); }
 .btn.small { padding: 3px 10px; font-size: 13px; }
-.btn:disabled { opacity: 0.55; cursor: default; }
+.btn:disabled { opacity: 0.55; cursor: not-allowed; }
 
 /* flash / toast */
 
@@ -593,8 +742,31 @@ input.tab-input {
   animation: toast-in 0.18s ease-out;
   /* Never wider than the viewport minus the wrap's offsets. */
   max-width: min(380px, calc(100vw - 40px));
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
 }
-.toast.error { background: var(--danger); color: var(--on-accent); cursor: pointer; }
+.toast.error { background: var(--danger); color: var(--on-accent); }
+/* The dismissal control: a real button (keyboard-reachable), styled to
+   read as part of the toast it closes. */
+.toast-close {
+  appearance: none;
+  background: none;
+  border: 0;
+  padding: 0;
+  margin-left: auto;
+  font: inherit;
+  line-height: inherit;
+  color: inherit;
+  cursor: pointer;
+  flex: 0 0 auto;
+  border-radius: 6px;
+}
+/* Hover and pressed feedback: the toast surface is the same dark navy
+   in both themes as the topbar, so the topbar's white-overlay tints are
+   the matching pair already in the palette, no new colour. */
+.toast-close:hover { background: var(--topbar-hover); }
+.toast-close:active { background: var(--topbar-active); }
 @keyframes toast-in {
   from { transform: translateY(8px); opacity: 0; }
   to { transform: none; opacity: 1; }
@@ -624,9 +796,14 @@ input.tab-input {
 
 .muted { color: var(--muted); }
 .small { font-size: 13px; }
+/* The status line of a table that refreshes itself ("New records: 3"):
+   it sits next to the table and stays empty until something arrives. */
+.live-status { display: block; min-height: 18px; color: var(--muted); font-size: 13px; }
 /* Focused or program-scrolled controls must stay clear of the sticky
-   topbar (52px + margin). */
-input, select, textarea, button, a, [tabindex] { scroll-margin-top: 64px; }
+   topbar (52px + margin); the offset lives in --scroll-offset so the
+   wrapped-topbar media query below re-declares the value instead of
+   repeating the whole rule. */
+input, select, textarea, button, a, [tabindex] { scroll-margin-top: var(--scroll-offset); }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 code, pre.code {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -661,7 +838,10 @@ pre.mono { white-space: pre-wrap; }
   background: var(--btn-bg);
 }
 .pagination span.current { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
-.pagination span.gap { border: none; background: none; color: var(--muted); padding: 4px 4px; }
+.pagination a:active { background: var(--btn-hover); }
+/* The gap of a numbered pager: the pages it stands for are not shown,
+   so it carries no border and no background of its own. */
+.pagination .gap { color: var(--muted); padding: 0 2px; }
 
 .filters {
   display: flex;
@@ -673,6 +853,19 @@ pre.mono { white-space: pre-wrap; }
 .filters .field { margin: 0; min-width: 130px; }
 .filters .field label { font-size: 12px; }
 .filters .field input, .filters .field select { padding: 6px 8px; font-size: 13.5px; }
+
+/* The proxies filter bar (proxies/list.html): nine controls in one flat
+   flex row wrapped into ragged orphans once the speed and egress pickers
+   joined. The status checkboxes keep their column, the seven pickers and
+   the search box line up two rows beside them (a 4-column grid, the
+   button closes the line at the right edge). */
+.filters-grid .filter-grid {
+  flex: 1 1 560px;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(130px, 1fr));
+  gap: 10px;
+}
+.filters-grid .filter-grid .field { min-width: 0; }
 
 .row-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .row-actions form { margin: 0; }
@@ -714,6 +907,10 @@ dialog .dialog-actions { display: flex; gap: 10px; justify-content: flex-end; ma
    here, otherwise the children render as block boxes and the side-by-side
    design intent is lost. */
 div.inline-controls { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+/* The visible name of the unit select in a rate-limit pair (settings
+   editor): the `.field label` rule above would bold it and drop it off
+   the row's centre with its 4px bottom margin. */
+.field .inline-controls > label { font-weight: 500; margin: 0; }
 /* A number paired with a unit select is one control, not two stacked
    full-width boxes. The `.field` rule above gives every input
    `width: 100%`, and inside a wrapping flex row that makes each half
@@ -731,11 +928,18 @@ div.inline-controls { display: flex; gap: 6px; align-items: center; flex-wrap: w
 
 .login-wrap {
   min-height: 100vh;
+  /* dvh follows the visible area on mobile browsers, where 100vh also
+     includes the address bar and grows the wrapper past what is on
+     screen, pushing the login box into a scroll. The plain vh line
+     stays first as the fallback for engines without the unit. */
+  min-height: 100dvh;
   display: flex;
   align-items: center;
   justify-content: center;
 }
 .login-box { width: min(340px, calc(100vw - 32px)); }
+/* The panel padding already separates the prefs row from the heading. */
+.login-heading { margin-top: 0; }
 
 .htmx-indicator { display: none; }
 .htmx-request .htmx-indicator, .htmx-request.htmx-indicator { display: inline-block; }
@@ -818,12 +1022,17 @@ div.inline-controls { display: flex; gap: 6px; align-items: center; flex-wrap: w
 .stat-split-bar {
   flex: 1 1 120px;
   display: flex;
-  gap: 1px;
+  gap: 2px;
   height: 14px;
   border-radius: 4px;
   overflow: hidden;
   background: var(--badge-neutral-bg);
 }
+/* The 2px gaps show the track colour, which clears 3:1 against every
+   segment in both themes (4.72–6.11 measured). Neighbouring status
+   fills sit far below 3:1 against each other (alive vs ready is
+   1.07:1 in the light theme), so the boundary between two segments is
+   the track showing through, not a contrast step between the fills. */
 .stat-split-seg { height: 100%; width: var(--w, 0%); }
 .stat-split-seg.alive, .legend-dot.alive { background: var(--ok); }
 .stat-split-seg.ready, .legend-dot.ready { background: var(--ready); }
@@ -838,6 +1047,9 @@ div.inline-controls { display: flex; gap: 6px; align-items: center; flex-wrap: w
   justify-content: flex-end;
 }
 .stat-split-counts a.badge:hover { text-decoration: none; filter: brightness(0.92); }
+/* Pressed: one step darker than hover, so the tap on a counter badge
+   registers even before the navigation lands. */
+.stat-split-counts a.badge:active { filter: brightness(0.85); }
 
 /* Pipeline builder widget. */
 .ped-columns {
@@ -857,6 +1069,24 @@ div.inline-controls { display: flex; gap: 6px; align-items: center; flex-wrap: w
 .ped-row input[type="text"]:not(.mono) { flex: 1 1 160px; }
 .ped-row input.mono { flex: 0 0 70px; }
 .ped-row input[name$="_key"] { flex: 0 1 110px; }
+/* Column captions above the rule rows: the row fields carry only a
+   placeholder (it vanishes once a value is typed) and an aria-label,
+   so a filled row shows no visible field names. The caption div sits
+   outside the rows container (htmx re-renders the rows wholesale), is
+   aria-hidden in the markup (the inputs keep their own labels) and
+   mirrors the row flex so every caption sits over its column. */
+.ped-row-head {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.ped-row-head .head-grow { flex: 1 1 160px; }
+.ped-row-head .head-flags { flex: 0 0 70px; }
+.ped-row-head .ped-arrow { visibility: hidden; }
 /* The rows sit inside a `.field`, so `.field select { width: 100% }` gave
    every target select the full panel width and wrapped a rule over three
    ragged lines. */
@@ -929,8 +1159,11 @@ div.inline-controls { display: flex; gap: 6px; align-items: center; flex-wrap: w
 
 /* Live preview in-flight cue: htmx flags the builder with
    .htmx-request while the preview request runs (the preview container
-   is the builder's sibling). */
-#ped-builder.htmx-request ~ #ped-preview { opacity: 0.55; }
+   sits inside the builder, so the rule is a descendant selector).
+   0.75, not lower: the dimmed text must still clear 4.5:1 against the
+   code background in both themes (6.49:1 light, 7.48:1 dark at 0.75;
+   0.55 failed the light theme at 3.54:1). */
+#ped-builder.htmx-request #ped-preview { opacity: 0.75; }
 
 /* topbar squeeze (phones) */
 
@@ -941,9 +1174,9 @@ div.inline-controls { display: flex; gap: 6px; align-items: center; flex-wrap: w
    dark theme. */
 @media (max-width: 480px) {
   .topbar { gap: 2px 8px; }
-  .lang-switch a { padding: 4px 8px; }
-  .theme-switch a .theme-label { display: none; }
-  .theme-switch a .theme-icon {
+  .lang-switch button { padding: 4px 8px; }
+  .theme-switch button .theme-label { display: none; }
+  .theme-switch button .theme-icon {
     display: inline-block;
     vertical-align: -3px;
   }
@@ -984,15 +1217,15 @@ div.inline-controls { display: flex; gap: 6px; align-items: center; flex-wrap: w
     white-space: nowrap;
     padding: 6px 12px;
   }
-  .lang-switch a {
+  .lang-switch a, .lang-switch button {
     display: inline-flex;
     align-items: center;
     min-height: 44px;
   }
   /* Below 1300px the topbar wraps to two rows (~110px): the 64px base
      scroll-margin drops anchors and validation focus behind the header. */
-  input, select, textarea, button, a, [tabindex] {
-    scroll-margin-top: 120px;
+  :root {
+    --scroll-offset: 120px;
   }
 }
 
@@ -1004,6 +1237,10 @@ div.inline-controls { display: flex; gap: 6px; align-items: center; flex-wrap: w
   .container { padding: 16px 12px 48px; }
   .panel { padding: 14px; }
 
+  /* The 2x2 middle band of the stat grids ends here: one card per row
+     on a phone. */
+  .grid.cols-4 { grid-template-columns: 1fr; }
+
   /* iOS Safari zooms the page on focus for any input with font-size
      below 16px, keep form controls at 16px. The selectors mirror the
      base rules so specificity does not let `font: inherit` win.
@@ -1011,12 +1248,17 @@ div.inline-controls { display: flex; gap: 6px; align-items: center; flex-wrap: w
      at 13px it both triggered the zoom and stayed a 23px-tall target. */
   .field input[type="text"], .field input[type="number"],
   .field input[type="password"], .field input[type="url"],
-  .field select, .field textarea,
+  .field input[type="file"], .field select, .field textarea,
   .filters .field input, .filters .field select,
   .cleanup-op input, .cleanup-op select,
   .topn-picker select { font-size: 16px; }
-  /* 16px text only lifts a select to 39px, still under the target. */
-  .field select, .filters .field select, .ped-row select,
+  /* 16px text only lifts a select to 39px, still under the target; the
+     text inputs of the same forms land at ~41px (16px text + padding +
+     border), the file input stays at its UA height — all under. */
+  .field input[type="text"], .field input[type="number"],
+  .field input[type="password"], .field input[type="url"],
+  .field input[type="file"], .field select,
+  .filters .field select, .ped-row select,
   .cleanup-op input, .cleanup-op select,
   .topn-picker select { min-height: 44px; }
 
@@ -1026,17 +1268,37 @@ div.inline-controls { display: flex; gap: 6px; align-items: center; flex-wrap: w
   .field .inline-controls input[type="number"] { width: 100%; }
   .field .inline-controls select { width: 100%; }
 
+  /* The proxies filter grid drops to two columns: four 130px+ columns
+     do not fit a phone, and the grid would overflow before it wraps. */
+  .filters-grid .filter-grid { grid-template-columns: repeat(2, 1fr); }
+
   /* Comfortable touch targets (44px) for small controls. */
   .btn, .btn.primary, .btn.danger { min-height: 44px; padding-top: 9px; padding-bottom: 9px; }
   .btn.small { padding: 8px 12px; min-height: 44px; }
   .check-row { min-height: 44px; }
   .check-row input { width: 18px; height: 18px; }
+  /* The row height alone is not the target: only the input and its
+     label react to a click, so the label stretches over the full row
+     and its text stays centred. */
+  .check-row label { align-self: stretch; display: flex; align-items: center; }
   .pagination a, .pagination span.page {
     padding: 8px 13px;
     display: inline-flex;
     align-items: center;
     min-height: 44px;
   }
+
+  /* Cell links (source names, endpoint URLs): 44px-tall targets. The
+     flex box grows the row; the truncated .cell-link keeps its
+     ellipsis (a flex container cannot render one) and takes the height
+     from vertical padding instead, which sits inside its own line box
+     and stays clickable. */
+  table.data td > a:not(.cell-link), .kv td a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+  table.data td > a.cell-link { padding: 13px 0; }
 
   /* Narrower truncation caps: more columns fit before the scroll
      container kicks in. */
@@ -1063,8 +1325,25 @@ div.inline-controls { display: flex; gap: 6px; align-items: center; flex-wrap: w
   .endpoints td:first-child { min-width: 150px; }
 
   /* Distribution rows (stats): counters drop onto their own line
-     instead of squeezing the bar. */
+     instead of squeezing the bar. The counter badges are links with a
+     ~21px box and sat 4px apart — under the touch target once they
+     are the only things on the line. */
   .stat-split-row { flex-wrap: wrap; }
+  .stat-split-counts { gap: 8px; }
+  .stat-split-counts .badge {
+    min-height: 44px;
+    padding: 8px 12px;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  /* The rule-row captions describe side-by-side columns; stacked rows
+     have no columns to describe. */
+  .ped-row-head { display: none; }
+
+  /* The topbar switchers are the only controls left under the target:
+     ~25px tall buttons with a 2px gap between them. */
+  .lang-switch { gap: 8px; }
 
   /* Ingest chart: the label is a column-flex child sized to its content
      (up to the 64px cap), so on a narrow screen the seven 64px labels
@@ -1098,21 +1377,103 @@ div.inline-controls { display: flex; gap: 6px; align-items: center; flex-wrap: w
 
   /* Pipeline builder rows: the base `flex: 0 0 70px` on `.mono` inputs
      plus the four other controls exceed a 360 px row. Let everything
-     grow to 100 % and stack vertically. */
+     grow to 100 % and stack vertically. The important shorthand on
+     `.ped-row > *` already resets every child's basis, so no per-input
+     override is needed. */
   .ped-row { flex-direction: column; align-items: stretch; }
   .ped-row > * { flex: 1 1 auto !important; width: 100%; min-width: 0; }
-  .ped-row input[type="text"]:not(.mono) { flex-basis: auto; }
   .ped-arrow { transform: rotate(90deg); align-self: flex-start; }
   /* The remove button keeps its own size: a full-width row of its own is
      an easy mis-tap on a destructive action, and it wasted a whole
-     screen row per rule. */
-  .ped-row > button { flex: 0 0 auto !important; width: auto; align-self: flex-end; }
+     screen row per rule. The ✕ glyph alone is ~37px wide even with the
+     small-button padding above, so the min-width lifts it to the 44px
+     target; the button text centres (the UA default). */
+  .ped-row > button { flex: 0 0 auto !important; width: auto; align-self: flex-end; min-width: 44px; }
   .ped-columns > div { min-width: 0; }
 
   /* Stat-bar chart: cap each column at a sane minimum so seven bars fit
      inside the panel padding without truncation of the bar label. */
   .stat-bar-col { max-width: 36px; }
   .stat-bar-label { font-size: 9.5px; }
+}
+
+/* Touch targets do not depend on the viewport width: a tablet in the
+   701–1300px band taps with a finger too, and neither the base rules
+   (~38px buttons, ~27px small ones) nor the 700px block above reach
+   it. The same minimums as the mobile block, keyed to the input
+   modality instead of the width; CSS has no mixins, so the selector
+   lists repeat. With a mouse every rule here is inert. */
+@media (pointer: coarse) {
+  .btn, .btn.primary, .btn.danger { min-height: 44px; padding-top: 9px; padding-bottom: 9px; }
+  .btn.small { padding: 8px 12px; min-height: 44px; }
+  /* The rule-remove ✕ is a glyph inside .btn.small: the padding above
+     lifts the height, the min-width lifts the ~37px width to the
+     target without stretching the button over the whole row. */
+  .ped-row > button { min-width: 44px; }
+  .check-row { min-height: 44px; }
+  .check-row input { width: 18px; height: 18px; }
+  /* The row height alone is not the target: only the input and its
+     label react to a click, so the label stretches over the full row
+     and its text stays centred. */
+  .check-row label { align-self: stretch; display: flex; align-items: center; }
+  .pagination a, .pagination span.page {
+    padding: 8px 13px;
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+  /* Cell links (source names, endpoint URLs): same treatment as the
+     700px block above — the flex box grows the row, the truncated
+     .cell-link keeps its ellipsis and takes the height from vertical
+     padding inside its own line box. */
+  table.data td > a:not(.cell-link), .kv td a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+  table.data td > a.cell-link { padding: 13px 0; }
+  /* The dismissal button of a toast: a 44x44 box centred on the glyph.
+     The negative margins spend the toast's own padding instead of
+     growing the toast (10px top/bottom, 8px of the 16px right). */
+  .toast-close {
+    min-width: 44px;
+    min-height: 44px;
+    margin: -10px -8px -10px auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .field input[type="text"], .field input[type="number"],
+  .field input[type="password"], .field input[type="url"],
+  .field input[type="file"], .field select, .field textarea,
+  .filters .field input, .filters .field select,
+  .ped-row select, .cleanup-op input, .cleanup-op select,
+  .topn-picker select { font-size: 16px; }
+  .field input[type="text"], .field input[type="number"],
+  .field input[type="password"], .field input[type="url"],
+  .field input[type="file"], .field select,
+  .filters .field select, .ped-row select,
+  .cleanup-op input, .cleanup-op select,
+  .topn-picker select { min-height: 44px; }
+  .stat-split-counts { gap: 8px; }
+  .stat-split-counts .badge {
+    min-height: 44px;
+    padding: 8px 12px;
+    display: inline-flex;
+    align-items: center;
+  }
+  .topbar nav a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+  /* Links and buttons alike: the login screen switchers are links, the
+     topbar ones are buttons, both are finger targets. */
+  .lang-switch a, .lang-switch button {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
 }
 
 /* Very narrow phones (iPhone SE 1st gen, older Android): a second

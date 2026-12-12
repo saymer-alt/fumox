@@ -1,0 +1,127 @@
+# meow-rs bootstrap configuration for Fumox T2 health checks.
+# This is a TEMPLATE: the container renders it at startup (entrypoint.sh)
+# into a tmpfs, replacing the two placeholders below with the values of
+# FUMOX_MEOW__API_BIND and FUMOX_MEOW__API_TOKEN; the rendered copy holds
+# the controller secret, which is why it never touches a disk
+# meow-rs runs headless here: fumox-probe generates the real proxy list,
+# writes it to the shared exchange volume and hot-reloads it via
+# `PUT /configs`. The external-controller is NOT hot-swappable on reload,
+# so the API (and its secret) stay up across every probe-driven reload.
+#
+# `listeners:` is a STARTUP SNAPSHOT in meow-rs v0.29.0: a `PUT /configs`
+# cannot add, remove or retarget one, and there is no per-listener `proxy:`
+# override in this release. The measurement lanes are therefore declared
+# once here, at startup, and never touched by the probe's reload payload.
+# Each is a plain mixed listener bound to an ephemeral port (`port: 0`);
+# the probe reads the resolved ports from `GET /listeners` before every T2
+# batch and pins a lane to the proxy under test with a hot-reloadable
+# `IN-PORT,<port>,fumox-{id}` rule in the generated config. No fixed ports
+# to keep in sync with app.toml, no port collisions between restarts.
+#
+# The `secret:` below is not hot-swappable either: since meow-rs v0.30.0 a
+# `PUT /configs` that adds, changes or removes it is refused with
+# "changing the controller secret requires a restart". The generated config
+# therefore repeats the very same secret, and the secret stays up across
+# every probe-driven reload. Do not rotate FUMOX_MEOW__API_TOKEN without
+# restarting the kernel: the probe and the kernel must agree on it.
+# (A kernel started with meow-rs' own `--secret` flag keeps the key out of
+# its YAML; the probe notices the refusal and reloads without the key.)
+#
+# 16 is the maximum `[network].speed_concurrency` the config validator
+# allows, so the probe always has enough lanes. Unused listeners cost one
+# idle socket each and no memory per connection.
+
+allow-lan: false
+mode: rule
+# warning, not silent: a completely quiet kernel hides what a T2 batch
+# died of (listen failures, config rejects); warnings and above reach the
+# container log, the per-request chatter below warning stays off
+log-level: warning
+
+# Clash external-controller REST API. fumox-probe connects to it over the
+# container network (compose) or the pod loopback (quadlet/kube) and sends
+# the secret as `Authorization: Bearer <token>`.
+# The placeholder is replaced with FUMOX_MEOW__API_BIND: bind it to
+# 127.0.0.1 when the probe shares the network namespace with the kernel
+# (the pod layouts), and to 0.0.0.0 only when the probe reaches it over a
+# container network (compose). The port is never published to the host:
+# the controller can rewrite the kernel's configuration, so it must stay
+# reachable from the probe alone
+external-controller: __FUMOX_MEOW_API_BIND__
+secret: "__FUMOX_MEOW_API_SECRET__"
+
+# Off and minimize disk writes
+traffic-ledger: {enable: false}
+logbook: {enable: false}
+
+proxies: []
+rules: []
+
+# Measurement lanes. `port: 0` asks meow-rs for a free port at startup; the
+# probe discovers the actual ports through `GET /listeners`. The names are
+# stable so the probe can tell the lanes apart from any other listener.
+listeners:
+- name: fumox-measure-0
+  type: mixed
+  listen: 0.0.0.0
+  port: 0
+- name: fumox-measure-1
+  type: mixed
+  listen: 0.0.0.0
+  port: 0
+- name: fumox-measure-2
+  type: mixed
+  listen: 0.0.0.0
+  port: 0
+- name: fumox-measure-3
+  type: mixed
+  listen: 0.0.0.0
+  port: 0
+- name: fumox-measure-4
+  type: mixed
+  listen: 0.0.0.0
+  port: 0
+- name: fumox-measure-5
+  type: mixed
+  listen: 0.0.0.0
+  port: 0
+- name: fumox-measure-6
+  type: mixed
+  listen: 0.0.0.0
+  port: 0
+- name: fumox-measure-7
+  type: mixed
+  listen: 0.0.0.0
+  port: 0
+- name: fumox-measure-8
+  type: mixed
+  listen: 0.0.0.0
+  port: 0
+- name: fumox-measure-9
+  type: mixed
+  listen: 0.0.0.0
+  port: 0
+- name: fumox-measure-10
+  type: mixed
+  listen: 0.0.0.0
+  port: 0
+- name: fumox-measure-11
+  type: mixed
+  listen: 0.0.0.0
+  port: 0
+- name: fumox-measure-12
+  type: mixed
+  listen: 0.0.0.0
+  port: 0
+- name: fumox-measure-13
+  type: mixed
+  listen: 0.0.0.0
+  port: 0
+- name: fumox-measure-14
+  type: mixed
+  listen: 0.0.0.0
+  port: 0
+- name: fumox-measure-15
+  type: mixed
+  listen: 0.0.0.0
+  port: 0

@@ -1,21 +1,25 @@
-//! Public subscription endpoints.
+//! Public subscription endpoints: `GET /sub/{token|slug}`, `GET /src/{token|slug}`,
+//! `GET /export/alive/{token}` and `GET /export/ready/{token}` (see
+//! [`crate::alive_export`]), plus `GET /healthz` (added by [`public_app`]).
+//! The output format is fixed by the profile (`?format=` is forbidden); only
+//! 200 responses are cached. Outcome table:
 //!
-//! `GET /sub/{token|slug}` serves a profile, `GET /src/{token|slug}` a
-//! single source. Output format is fixed by the profile (`?format=` is
-//! forbidden); only 200 responses are cached, and the full
-//! outcome table is implemented:
-//!
-//! - recoverable source errors (`network`, `http_server`) → serve the DB
-//!   snapshot as stale + `X-Fumox-Stale: true`, no cutoff;
+//! - recoverable source errors (`network`, `http_server`) → DB snapshot as
+//!   stale + `X-Fumox-Stale: true`, no cutoff;
 //! - unrecoverable `http_client` → the upstream status code, not cached;
 //! - `parse_error` → stale snapshot or empty output + `X-Fumox-Warning:
 //!   parse-error`;
 //! - every proxy quarantined/removed → empty valid output +
-//!   `X-Fumox-Warning: all-proxies-quarantined`.
+//!   `X-Fumox-Warning: all-proxies-quarantined`;
+//! - entries the format cannot express → output +
+//!   `X-Fumox-Warning: incompatible-entries-skipped` + the count in
+//!   `X-Fumox-Skipped`.
 
-use crate::cache::{Caches, InlineClaim, InlineOutcome, Rendered};
+use crate::cache::{
+    Caches, InlineClaim, InlineOutcome, InlineRenderGuard, RENDER_FRESHNESS_CAP_SECS, Rendered,
+};
 use crate::pipeline::{self, Candidate, CompiledPipeline, PipelineIssue};
-use crate::security::{RateLimiter, client_key, ct_eq, fmt_rfc3339_utc};
+use crate::security::{ClientKeySource, RateLimiter, client_key, fmt_rfc3339_utc};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
@@ -34,26 +38,8 @@ use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-/// Upper bound on how long a rendered subscription body is served from the
-/// processed cache as fresh, in seconds.
-///
-/// A source TTL answers a different question: how often to re-download the
-/// upstream feed, and the admin form accepts up to a day. Health is owned by
-/// another process: `fumox-probe` moves rows between tiers, and the server
-/// only hears about it when the next ingest invalidates the rendering. Left
-/// unbounded, a node the probe just retired keeps being served for a whole
-/// TTL. The window is therefore fixed and short, the same reasoning (and the
-/// same value) as `alive_export::EXPORT_TTL_SECS`: long enough to collapse a
-/// burst of client downloads into one render, far shorter than a probe cycle.
-/// A stale entry is still served immediately (stale-while-revalidate), so
-/// this costs one background re-render per window, never a 5xx.
-const RENDER_FRESHNESS_CAP_SECS: i64 = 30;
-
-/// Deadline for one inline (cache-miss) render, and the same deadline a
-/// waiter gives the leader it is waiting behind. Generous next to a real
-/// render (milliseconds on a warm database) and short enough that a render
-/// wedged on the write lock answers instead of holding every request for
-/// that key open.
+/// Deadline for one inline (cache-miss) render, and the wait a request gives
+/// a wedged leader before answering itself instead of holding open.
 const WAIT_FOR_LEADER: Duration = Duration::from_secs(30);
 
 /// Shared state of the public listener.
@@ -67,32 +53,36 @@ pub struct AppState {
     pub limits: PublicRateLimits,
     /// CIDRs of reverse proxies whose `X-Forwarded-For` / RFC 7239 `Forwarded:
     /// for=…` are honored for the per-IP rate-limit key. Empty = never honor
-    /// forwarded headers (any caller can otherwise spoof the key).
+    /// forwarded headers (otherwise spoofable).
     pub trusted_cidrs: Vec<ipnet::IpNet>,
-    /// Hostnames / IPs allowed to reach the public listener. Empty = accept
-    /// any host (today's behavior); setting this locks the alive-export
-    /// endpoint to the operator's own hostname.
-    pub allowed_hosts: Vec<String>,
-    /// Row ceiling of one `/export/alive` / `/export/ready` body
-    /// (`[server].export_max_rows`). The two links have no upstream cap of
-    /// their own, so this is the only thing bounding one public request.
-    pub export_max_rows: u32,
+    /// Which forwarding header the trusted proxy writes; only it is read.
+    /// `None` honors none, so the peer address stays the client.
+    pub trusted_header: fumox_core::config::TrustedHeader,
+    /// Hosts allowed to reach the public listener, canonicalized once at
+    /// construction ([`crate::host_gate::HostAllowlist`]). Empty = accept
+    /// any host; setting this locks the alive-export endpoint to the
+    /// operator's own hostname.
+    pub allowed_hosts: crate::host_gate::HostAllowlist,
+    /// The two export links' settings: the body row ceiling
+    /// (`[server].export_max_rows`) and the capability token, in process
+    /// memory so a rotation reaches both listeners at once.
+    pub export: crate::alive_export::ExportState,
 }
 
 impl AppState {
-    /// Assemble the shared state of the public listener from its
-    /// dependencies. The single construction site for `AppState` (the
-    /// startup wiring in `main` and the admin panel's in-process preview
-    /// (`admin::handlers::profiles`) both go through it), so the two can
-    /// never drift apart on how the listener is configured.
+    /// Single construction site for `AppState`: the startup wiring and the
+    /// admin panel's in-process preview (`admin::handlers::profiles`) both
+    /// go through it, so the two cannot drift on listener configuration.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         pool: DbPool,
         caches: Caches,
         geo: Arc<GeoResolver>,
         limits: PublicRateLimits,
         trusted_cidrs: Vec<ipnet::IpNet>,
+        trusted_header: fumox_core::config::TrustedHeader,
         allowed_hosts: Vec<String>,
-        export_max_rows: u32,
+        export: crate::alive_export::ExportState,
     ) -> Self {
         Self {
             pool,
@@ -100,15 +90,38 @@ impl AppState {
             geo,
             limits,
             trusted_cidrs,
-            allowed_hosts,
-            export_max_rows,
+            trusted_header,
+            // The raw config list is canonicalized exactly once, here: the
+            // gate compares against a ready list, never re-canonicalizes
+            allowed_hosts: crate::host_gate::HostAllowlist::new(&allowed_hosts),
+            export,
         }
+    }
+
+    /// In-process preview state for the admin profile card (renders exactly
+    /// what `/sub` would serve without crossing the public listener): the
+    /// owner's pool, caches, geo resolver and export state, unlimited
+    /// rate-limit counters (never consulted in-process), no trusted proxies.
+    pub fn for_preview(owner: &crate::admin::AdminState) -> Self {
+        Self::new(
+            owner.pool.clone(),
+            owner.caches.clone(),
+            owner.geo.clone(),
+            PublicRateLimits::unlimited(),
+            Vec::new(),
+            fumox_core::config::TrustedHeader::None,
+            Vec::new(),
+            crate::alive_export::ExportState::new(
+                owner.server().export_max_rows,
+                owner.export_token.clone(),
+            ),
+        )
     }
 }
 
 /// Per-IP rate limiters of the public listener: a generous ceiling for
 /// every request and a strict one for failed access-token checks (HTTP
-/// 403), the brute-force signal for protected profiles.
+/// 403), the brute-force signal.
 #[derive(Clone)]
 pub struct PublicRateLimits {
     all: Arc<RateLimiter>,
@@ -138,8 +151,8 @@ impl PublicRateLimits {
         }
     }
 
-    /// For paths that never cross the middleware (in-process previews):
-    /// counters that can never trip.
+    /// For in-process previews, which never cross the middleware: counters
+    /// that can never trip.
     pub fn unlimited() -> Self {
         Self::new(u64::MAX, u64::MAX)
     }
@@ -166,43 +179,71 @@ pub fn router(state: AppState) -> Router {
 ///
 /// `/healthz` is added *after* the rate-limit layer on purpose: an
 /// exhausted public window must not make an orchestrator's probe answer
-/// 429 and restart a healthy instance. Kept as one function so the
-/// layering is testable without binding listeners.
-/// `health_pool` is a pool reserved for `/healthz` alone, not the render
-/// pool. The liveness answer must not depend on render load: a saturated
-/// pool is this process's own load, and an orchestrator reads 503 as
-/// "restart me", so sharing the pool turns a busy minute into a restart
-/// loop. The dedicated pool holds one connection and is only ever asked
-/// `SELECT 1`.
-pub fn public_app(state: AppState, health_pool: DbPool) -> Router {
+/// 429 and restart a healthy instance. One function so the layering is
+/// testable without binding listeners. `health_pool` is a [`HealthPool`],
+/// reserved for `/healthz` alone and proven by its type.
+pub fn public_app(state: AppState, health_pool: HealthPool) -> Router {
+    let geo = state.geo.clone();
+    let pool = health_pool.pool().clone();
     router(state).route(
         "/healthz",
         get(move || {
-            let pool = health_pool.clone();
-            async move { healthz(pool).await }
+            let pool = pool.clone();
+            let geo = geo.clone();
+            async move { healthz(pool, geo).await }
         }),
     )
 }
 
+/// A pool reserved for `/healthz` alone, proven by its type. The liveness
+/// answer must not depend on render load: a saturated pool is this
+/// process's own load, and an orchestrator reads 503 as "restart me", so
+/// sharing the pool turns a busy minute into a restart loop. The
+/// constructor forces one connection, so a call site cannot hand the
+/// render pool over by accident.
+#[derive(Clone)]
+pub struct HealthPool(DbPool);
+
+impl HealthPool {
+    /// The deployment's database with one connection, whatever
+    /// `[database].max_connections` says.
+    pub async fn dedicated(
+        config: &fumox_core::config::DatabaseConfig,
+    ) -> fumox_core::Result<Self> {
+        let mut config = config.clone();
+        config.max_connections = 1;
+        Ok(Self(fumox_core::db::connect_pool(&config).await?))
+    }
+
+    /// The inner pool: `/healthz` runs its `SELECT 1` on it, the tests
+    /// hold or close its single connection.
+    pub(crate) fn pool(&self) -> &DbPool {
+        &self.0
+    }
+}
+
 /// Liveness probe: 200 while the database answers a trivial query, 503
-/// once it does not. Deliberately shallow: a stalled scheduler or a quiet
-/// pool is not process liveness, an unwritable or unreachable database is
-/// the one dependency the whole surface shares. The scheduler's own
-/// liveness is recorded under `meta.server_cycle` for the admin panel.
+/// once it does not. Deliberately shallow: the database is the one
+/// dependency the whole surface shares, and a stalled scheduler is not
+/// process liveness (`meta.server_cycle` carries that for the admin panel).
 ///
-/// A short acquire timeout, because this answer is read by an
-/// orchestrator that restarts the instance on 503. Waiting out sqlx's
-/// default 30 s to then say "unavailable" is the worst of both: the probe
-/// is what a restart is triggered by, so it must distinguish "the database
-/// is gone" from "the render pool is busy", and the busy case is this
-/// process's own load, not a fault worth restarting over.
-async fn healthz(pool: DbPool) -> Response {
+/// The 2 s acquire timeout keeps "database busy" distinct from "database
+/// gone": the orchestrator restarts on 503, and a busy render pool is this
+/// process's own load, not a fault worth restarting over. The second line
+/// names the geo state so the operator can tell "off", "no databases" and
+/// "degraded" apart without reading the log.
+async fn healthz(pool: DbPool, geo: Arc<GeoResolver>) -> Response {
     const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
+    let geo_line = format!("geo: {}\n", geo.state().as_str());
     match tokio::time::timeout(ACQUIRE_TIMEOUT, sqlx::query("SELECT 1").fetch_one(&pool)).await {
-        Ok(Ok(_)) => (StatusCode::OK, "ok\n").into_response(),
+        Ok(Ok(_)) => (StatusCode::OK, format!("ok\n{geo_line}")).into_response(),
         Ok(Err(error)) => {
             tracing::error!(error = %error, "/healthz database check failed");
-            (StatusCode::SERVICE_UNAVAILABLE, "database unavailable\n").into_response()
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("database unavailable\n{geo_line}"),
+            )
+                .into_response()
         }
         Err(_) => {
             tracing::warn!(
@@ -210,7 +251,11 @@ async fn healthz(pool: DbPool) -> Response {
                 "/healthz gave up waiting for a pool connection; \
                  reporting the instance busy rather than down"
             );
-            (StatusCode::SERVICE_UNAVAILABLE, "database busy\n").into_response()
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("database busy\n{geo_line}"),
+            )
+                .into_response()
         }
     }
 }
@@ -221,170 +266,184 @@ async fn healthz(pool: DbPool) -> Response {
 /// uncounted.
 async fn public_rate_limit(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let Some(connect) = req.extensions().get::<ConnectInfo<SocketAddr>>().cloned() else {
+        // Not keyable per IP, so the ceilings are inactive: embedded
+        // runtimes never carry the extension, and one line per request
+        // would be noise
+        warn_missing_connect_info_once();
         return next.run(req).await;
     };
-    let ip = client_key(connect.0, req.headers(), &state.trusted_cidrs).to_string();
-    if !state.limits.all.allow(&ip).await {
-        return error_response(
+    let (key, source) = client_key(
+        connect.0,
+        req.headers(),
+        &state.trusted_cidrs,
+        state.trusted_header,
+    );
+    let ip = key.to_string();
+    // A key degraded to the peer despite a trusted proxy
+    // ([`ClientKeySource::PeerFallback`]) puts everything behind that peer
+    // into one bucket: say so once per window
+    if source == ClientKeySource::PeerFallback {
+        crate::security::warn_shared_peer_bucket(&ip, state.limits.all.window());
+    }
+    if let Err(retry_after) = state.limits.all.check(&ip).await {
+        log_rate_limit_refusal(&ip);
+        return error_response_with_retry(
             StatusCode::TOO_MANY_REQUESTS,
             "too many requests, try again later",
+            retry_after,
         );
     }
     let response = next.run(req).await;
+    post_response_limit(&state, &ip, response).await
+}
+
+/// The response-side half of [`public_rate_limit`]: log a failed secret
+/// check the handler marked, then apply the auth-failure window to a 403.
+async fn post_response_limit(state: &AppState, ip: &str, response: Response) -> Response {
     if let Some(check) = response.extensions().get::<AuthFailure>().copied() {
-        // A failed secret check on a public route (profile access token,
-        // export capability token): warn once per client key per window,
-        // debug after: the same coalescing the host gate's
-        // `alive_export::HostRejectLog` uses, so a token-guessing campaign
-        // is visible without one log line per request. The client key is
-        // logged, never the rejected token value.
-        if should_warn_auth_failure(&ip) {
-            tracing::warn!(client = %ip, check = check.0, "public secret check failed");
-        } else {
-            tracing::debug!(client = %ip, check = check.0, "public secret check failed");
-        }
+        log_auth_failure(ip, check.0);
     }
-    if response.status() == StatusCode::FORBIDDEN && !state.limits.auth_failures.allow(&ip).await {
-        // The failure window rejected the request, give the hit back to the
-        // generous window so one brute-force attempt does not cost the
-        // caller two windows.
-        state.limits.all.refund(&ip).await;
+    if response.status() == StatusCode::FORBIDDEN
+        && let Some(retry_after) = state.limits.auth_failures.check(ip).await.err()
+    {
+        // Refund the generous window: one brute-force attempt must not
+        // cost the caller two windows
+        state.limits.all.refund(ip).await;
         tracing::warn!(
             client = %ip,
             "auth-failure rate limit window exhausted; rejecting the request"
         );
-        return error_response(
+        return error_response_with_retry(
             StatusCode::TOO_MANY_REQUESTS,
             "too many failed access attempts, try again later",
+            retry_after,
         );
     }
     response
+}
+
+/// Log one refusal by the shared public window: warn once per client key
+/// per window, debug after. Only the client key is named, never a token
+/// or query string.
+fn log_rate_limit_refusal(ip: &str) {
+    if should_warn_rate_limit(ip) {
+        tracing::warn!(client = %ip, "public rate-limit window exhausted");
+    } else {
+        tracing::debug!(client = %ip, "public rate-limit window exhausted");
+    }
+}
+
+/// Log one failed secret check with the same per-window coalescing as
+/// [`log_rate_limit_refusal`]. Only the client key and the check name are
+/// logged, never the rejected token.
+fn log_auth_failure(ip: &str, check: &'static str) {
+    if should_warn_auth_failure(ip) {
+        tracing::warn!(client = %ip, check, "public secret check failed");
+    } else {
+        tracing::debug!(client = %ip, check, "public secret check failed");
+    }
 }
 
 /// Response extension a handler attaches when it rejected a request on a
 /// secret check (`/sub` access token, export capability token). The public
 /// rate-limit middleware reads it to log the failure with the client key it
 /// already computed: the handlers never see the peer address, so they
-/// cannot log one. The value names the check that failed; the checked
-/// token itself is never logged.
+/// cannot log one. The value names the check, the checked token is never
+/// logged.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AuthFailure(pub(crate) &'static str);
 
 /// Window within which a repeated auth failure from the same client key
-/// stays at debug level. The failure paths sit on public routes, so the log
-/// line has to serve two opposite extremes: a token-guessing campaign
-/// against `/sub` or `/export` must be visible immediately, while it must
-/// not get one warn per request.
+/// stays at debug: a token-guessing campaign must be visible immediately
+/// without one warn per request.
 const AUTH_FAIL_WARN_WINDOW: Duration = Duration::from_secs(3_600);
 
 /// Distinct client keys kept in the registry, bounding the memory a flood
-/// of distinct keys could pin. Hitting this count does not silence new
-/// keys: it bounds tracking, not warnings (see [`AuthFailLog::should_warn`]).
+/// of distinct keys could pin. Hitting it bounds tracking, not warnings.
 const AUTH_FAIL_MAX_TRACKED: usize = 1_024;
 
-/// Warns this registry may emit per [`AUTH_FAIL_WARN_WINDOW`]. Past it,
-/// failures drop to debug, but the first suppressed client of the window is
-/// named in a summary when the window rolls over.
+/// Warns this registry may emit per [`AUTH_FAIL_WARN_WINDOW`]; past it,
+/// failures drop to debug and the window's swallowed clients are named in
+/// a rollover summary.
 const AUTH_FAIL_MAX_WARNS: u32 = 64;
 
 /// Per-client warn registry for failed secret checks on the public
-/// listener, see [`AuthFailLog::should_warn`]. The same deduplication
-/// pattern as the host gate's `alive_export::HostRejectLog`, keyed by
-/// client key instead of host.
-static AUTH_FAIL_LOG: LazyLock<Mutex<AuthFailLog>> =
-    LazyLock::new(|| Mutex::new(AuthFailLog::default()));
+/// listener, the same bounded deduplication the host gate's
+/// `alive_export::HOST_REJECT_LOG` runs.
+static AUTH_FAIL_LOG: LazyLock<Mutex<crate::security::WarnRegistry>> = LazyLock::new(|| {
+    Mutex::new(crate::security::WarnRegistry::new(
+        AUTH_FAIL_WARN_WINDOW,
+        AUTH_FAIL_MAX_TRACKED,
+        AUTH_FAIL_MAX_WARNS,
+    ))
+});
 
-#[derive(Default)]
-struct AuthFailLog {
-    seen: HashMap<String, Instant>,
-    /// Start of the current warn window, and how much of
-    /// [`AUTH_FAIL_MAX_WARNS`] it has spent.
-    window_start: Option<Instant>,
-    warns_emitted: u32,
-    /// First client the window could not warn about, kept so the rollover
-    /// summary can name it.
-    suppressed: Option<String>,
-    /// Suppressed clients in the current window, for the rollover count.
-    suppressed_total: u64,
-}
-
-impl AuthFailLog {
-    /// Roll the window over if it has elapsed. Returns a summary to log
-    /// when the window that just closed had suppressed clients.
-    fn roll_window(&mut self, now: Instant) -> Option<String> {
-        let Some(start) = self.window_start else {
-            // First failure ever: open the window, report nothing.
-            self.window_start = Some(now);
-            return None;
-        };
-        if now.duration_since(start) < AUTH_FAIL_WARN_WINDOW {
-            return None;
-        }
-        let suppressed = self.suppressed.take();
-        let total = std::mem::take(&mut self.suppressed_total);
-        self.warns_emitted = 0;
-        self.window_start = Some(now);
-        suppressed.map(|client| {
-            format!(
-                "public auth failures: {total} dropped to debug this window, \
-                 first suppressed client {client}"
-            )
-        })
-    }
-
-    /// `true` when this failure of `client` should warn, plus a summary to
-    /// log when a window rolls over (see [`Self::roll_window`]).
-    ///
-    /// Three rules, in order: a client already warned inside the window is
-    /// quiet; a client past [`AUTH_FAIL_MAX_WARNS`] for the window is quiet
-    /// but remembered for the summary; otherwise it warns. The per-window
-    /// budget is what stops a token-guessing campaign from mirroring itself
-    /// into the log, and the summary is what stops the campaign from going
-    /// unseen: even as the hundred-and-first client of a busy hour it is
-    /// named once at the rollover.
-    fn should_warn(&mut self, client: &str, now: Instant) -> (bool, Option<String>) {
-        let summary = self.roll_window(now);
-        if let Some(first) = self.seen.get(client) {
-            if now.duration_since(*first) < AUTH_FAIL_WARN_WINDOW {
-                return (false, summary);
-            }
-            self.seen.insert(client.to_string(), now);
-            return (true, summary);
-        }
-        if self.seen.len() >= AUTH_FAIL_MAX_TRACKED {
-            // Bound the map, not the warnings: drop the oldest entry.
-            if let Some(oldest) = self
-                .seen
-                .iter()
-                .min_by_key(|(_, first)| **first)
-                .map(|(client, _)| client.clone())
-            {
-                self.seen.remove(&oldest);
-            }
-        }
-        self.seen.insert(client.to_string(), now);
-        if self.warns_emitted >= AUTH_FAIL_MAX_WARNS {
-            self.suppressed.get_or_insert_with(|| client.to_string());
-            self.suppressed_total += 1;
-            return (false, summary);
-        }
-        self.warns_emitted += 1;
-        (true, summary)
-    }
-}
-
-/// Whether a failed secret check from `client` should be logged at warn
-/// rather than debug (see [`AuthFailLog::should_warn`]). Logs the window
-/// summary when one came due, before the verdict for the request in hand.
+/// Whether a failed secret check from `client` logs at warn rather than
+/// debug. Logs the window summary when one came due, before the verdict.
 fn should_warn_auth_failure(client: &str) -> bool {
     let (warn, summary) = AUTH_FAIL_LOG
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .should_warn(client, Instant::now());
     if let Some(summary) = summary {
-        tracing::warn!(summary);
+        let named = summary.suppressed.first().cloned().unwrap_or_default();
+        tracing::warn!(
+            "public auth failures: {} dropped to debug this window, \
+             first suppressed client {named}",
+            summary.suppressed_total
+        );
     }
     warn
+}
+
+/// Window and caps of the shared-window rejection log, the same shape as
+/// the auth-failure registry.
+const RATE_LIMIT_WARN_WINDOW: Duration = AUTH_FAIL_WARN_WINDOW;
+const RATE_LIMIT_MAX_TRACKED: usize = AUTH_FAIL_MAX_TRACKED;
+const RATE_LIMIT_MAX_WARNS: u32 = AUTH_FAIL_MAX_WARNS;
+
+/// Per-client warn registry for refusals by the shared public window
+/// (`[server].rate_limit`), see [`should_warn_rate_limit`].
+static RATE_LIMIT_LOG: LazyLock<Mutex<crate::security::WarnRegistry>> = LazyLock::new(|| {
+    Mutex::new(crate::security::WarnRegistry::new(
+        RATE_LIMIT_WARN_WINDOW,
+        RATE_LIMIT_MAX_TRACKED,
+        RATE_LIMIT_MAX_WARNS,
+    ))
+});
+
+/// Whether one more refusal of `client` by the shared window logs at warn
+/// rather than debug. The registry's window is the limiter's own horizon.
+fn should_warn_rate_limit(client: &str) -> bool {
+    let (warn, summary) = RATE_LIMIT_LOG
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .should_warn(client, Instant::now());
+    if let Some(summary) = summary {
+        let named = summary.suppressed.first().cloned().unwrap_or_default();
+        tracing::warn!(
+            "public rate-limit refusals: {} dropped to debug this window, \
+             first suppressed client {named}",
+            summary.suppressed_total
+        );
+    }
+    warn
+}
+
+/// Set once per process, so a request without `ConnectInfo<SocketAddr>`
+/// warns about the inactive per-IP rate limiting exactly once (embedded
+/// runtimes would repeat it on every request).
+static MISSING_CONNECT_INFO_WARNED: LazyLock<std::sync::atomic::AtomicBool> =
+    LazyLock::new(|| std::sync::atomic::AtomicBool::new(false));
+
+/// Warn once per process that a request came in without
+/// `ConnectInfo<SocketAddr>`. Returns whether this call emitted it.
+fn warn_missing_connect_info_once() -> bool {
+    let first = !MISSING_CONNECT_INFO_WARNED.swap(true, std::sync::atomic::Ordering::SeqCst);
+    if first {
+        tracing::warn!("public request without ConnectInfo: per-IP rate limiting is inactive");
+    }
+    first
 }
 
 /// Non-cacheable error reply bubbling up from rendering.
@@ -393,16 +452,19 @@ struct ErrorReply {
     status: StatusCode,
     message: String,
     /// Whether the cached entry for this key must be dropped when a
-    /// background re-render fails this way. True for the unrecoverable
+    /// background re-render fails this way: true for the unrecoverable
     /// `http_client` outcome (SPEC §10.2: the upstream status code is
-    /// served), false when the failure is a transient server-side one where
-    /// the last good snapshot is still the best answer.
+    /// served), false for a transient failure where the last good snapshot
+    /// is still the best answer.
     drop_cached: bool,
 }
 
 impl ErrorReply {
-    fn internal(err: impl std::fmt::Display) -> Self {
-        tracing::error!(error = %err, "serving failed");
+    /// A database read failed mid-render. `target` names the cache key the
+    /// render was building (`sub:{profile_id}` / `src:{source_id}`), the
+    /// identifier the cache and the invalidations use.
+    fn internal(target: &str, err: impl std::fmt::Display) -> Self {
+        tracing::error!(target, error = %err, "serving failed");
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "internal server error".to_string(),
@@ -424,6 +486,9 @@ impl ErrorReply {
     /// The source answered with an unrecoverable client error: the upstream
     /// status is the answer, and a cached snapshot must not keep masking it.
     fn upstream_unavailable(status: StatusCode, message: String) -> Self {
+        // The message names the source and its last error, so the reply the
+        // subscriber sees is traceable from the log
+        tracing::warn!(status = %status, "upstream unavailable: serving the upstream status");
         Self {
             status,
             message,
@@ -455,24 +520,21 @@ async fn serve_sub(
     if !profile.enabled {
         return error_response(StatusCode::NOT_FOUND, "profile not found");
     }
-    // Optional per-profile access token: query parameter or
-    // Authorization: Bearer. NULL means the endpoint is public.
+    // Optional per-profile access token, query parameter or
+    // Authorization: Bearer. NULL means the endpoint is public. The row
+    // holds the token's hash, so the presented token is hashed and
+    // compared in constant time
     if let Some(required) = &profile.access_token {
         let provided = params
             .get("token")
             .cloned()
             .or_else(|| bearer_token(&headers));
-        // Constant-time comparison: the token is a secret checked on the
-        // public listener.
         let ok = provided
             .as_deref()
-            .is_some_and(|provided| ct_eq(provided, required));
+            .is_some_and(|provided| fumox_core::token::verify(provided, required));
         if !ok {
             let mut response =
                 error_response(StatusCode::FORBIDDEN, "access token is missing or invalid");
-            // Flag the failure for the public rate-limit middleware, which
-            // logs it with the client key it computed; this handler never
-            // sees the peer address, and the token value is never logged.
             response
                 .extensions_mut()
                 .insert(AuthFailure("profile access token"));
@@ -480,7 +542,7 @@ async fn serve_sub(
         }
     }
 
-    let key = format!("sub:{}", profile.id);
+    let key = Caches::profile_key(&profile.id);
     let render_state = state.clone();
     let render_profile = profile.clone();
     let sources_state = state.clone();
@@ -506,6 +568,7 @@ async fn serve_src(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
     if params.contains_key("format") {
         return error_response(
@@ -524,8 +587,28 @@ async fn serve_src(
     if !source.enabled {
         return error_response(StatusCode::NOT_FOUND, "source not found");
     }
+    // Optional per-source access token, the `/src` twin of the profile
+    // check in `serve_sub`. NULL means public. A profile's token guards
+    // `/sub` only, the source row carries its own secret
+    if let Some(required) = &source.access_token {
+        let provided = params
+            .get("token")
+            .cloned()
+            .or_else(|| bearer_token(&headers));
+        let ok = provided
+            .as_deref()
+            .is_some_and(|provided| fumox_core::token::verify(provided, required));
+        if !ok {
+            let mut response =
+                error_response(StatusCode::FORBIDDEN, "access token is missing or invalid");
+            response
+                .extensions_mut()
+                .insert(AuthFailure("source access token"));
+            return response;
+        }
+    }
 
-    let key = format!("src:{}", source.id);
+    let key = Caches::source_key(&source.id);
     let render_state = state.clone();
     let render_source = source.clone();
     let source_id = source.id.clone();
@@ -545,19 +628,16 @@ async fn serve_src(
     .await
 }
 
-/// Source ids a profile's rendering can draw from, used to scope the cache's
+/// Source ids a profile's rendering can draw from, scoping the cache's
 /// generation bookkeeping for a cold render (see
-/// [`Caches::begin_inline_render`]). A superset of what the render actually
-/// touches is fine: the render skips disabled or vanished members itself.
-///
-/// Only consulted on a cache miss: the resolution is a second, indexed read
-/// that a cache hit never pays.
+/// [`Caches::begin_inline_render`]). A superset is fine: the render skips
+/// disabled or vanished members itself. Only consulted on a cache miss.
 async fn member_source_ids(state: &AppState, profile_id: &str) -> Vec<String> {
     match profiles::get_sources(&state.pool, profile_id).await {
         Ok(links) => links.into_iter().map(|(source_id, _)| source_id).collect(),
         Err(err) => {
-            // The render itself is about to read the same table and will
-            // fail with the same error; nothing is stored either way.
+            // The render reads the same table next and fails with the same
+            // error either way
             tracing::error!(error = %err, "profile members lookup failed");
             Vec::new()
         }
@@ -579,136 +659,262 @@ where
     Fut: Future<Output = Result<Rendered, ErrorReply>> + Send + 'static,
     // `key_sources`: the sources the render draws from, resolved on the cold
     // path only. The inline-render claim is scoped to them, so an ingest of
-    // an unrelated source cannot refuse this key's put.
+    // an unrelated source cannot refuse this key's put
     S: FnOnce() -> SFut,
     SFut: Future<Output = Vec<String>>,
 {
+    // Cold-render horizon: the miss event reports how long the one real
+    // render took, so a hot path ("hit"/"stale") stays distinguishable
+    let serve_started = Instant::now();
     let now = fumox_core::models::now_ts();
     if let Some(rendered) = state.caches.processed_get(&key).await {
         if rendered.is_fresh(now) {
+            tracing::debug!(
+                key = %key,
+                elapsed_ms = serve_started.elapsed().as_millis() as u64,
+                outcome = "hit",
+                "subscription served from the processed cache"
+            );
             return to_response(&rendered);
         }
-        if let Some(claim) = state.caches.try_start_revalidate(&key).await {
-            let state = state.clone();
-            let key = key.clone();
-            let generation = claim.generation();
-            tokio::spawn(async move {
-                // The claim is released when `claim` drops, panic included.
-                let _claim = claim;
-                match make_render().await {
-                    Ok(rendered) => {
-                        // An invalidation that landed while this render ran
-                        // supersedes it: storing pre-change data with a full
-                        // TTL would resurrect the very staleness the
-                        // invalidation ended.
-                        if state
-                            .caches
-                            .processed_put_guarded(&key, Arc::new(rendered), generation)
-                            .await
-                            .is_none()
-                        {
-                            tracing::debug!(
-                                key = %key,
-                                "revalidation result dropped: the key was invalidated while rendering"
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        // An unrecoverable upstream answer is the endpoint's
-                        // answer now: drop the snapshot so the next request
-                        // re-renders and returns the upstream status instead
-                        // of the last good body with frozen headers.
-                        if err.drop_cached {
-                            state.caches.processed_invalidate(&key).await;
-                        }
-                        tracing::warn!(key = %key, status = %err.status, "revalidation failed");
-                    }
-                }
-            });
-        }
-        return to_response(&rendered);
+        return stale_serve(state, key, rendered, serve_started, make_render).await;
     }
+    cold_serve(state, key, key_sources, make_render, serve_started).await
+}
 
-    // Cold key: claim the render so a burst of requests on a
-    // just-invalidated key runs one render instead of one per request.
-    // The leader renders; a waiter wakes when the leader's claim ends and
-    // serves the stored entry, claiming its own render only when the
-    // leader stored none. A leader that *failed* publishes the failure, so
-    // a broken upstream costs one render rather than one per waiter.
-    // Claiming before rendering stays mandatory for the same reason as
-    // before: this key has no entry, so without the claim an invalidation
-    // landing now would not see it and the put below would store
-    // pre-change rows as fresh for a full TTL.
-    //
-    // The claim's sources are resolved once, here: the waiter loop can run
-    // several times and the lookup is a database query.
-    let claim_sources = key_sources().await;
+/// The stale half of [`serve_cached`]: the stale snapshot is the answer
+/// while a background re-render refreshes the entry behind it,
+/// single-flighted through the cache's revalidation claim (released when
+/// the task ends, panic included).
+async fn stale_serve<F, Fut>(
+    state: &AppState,
+    key: String,
+    rendered: Arc<Rendered>,
+    serve_started: Instant,
+    make_render: F,
+) -> Response
+where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<Rendered, ErrorReply>> + Send + 'static,
+{
+    if let Some(claim) = state.caches.try_start_revalidate(&key).await {
+        tokio::spawn(revalidate_stale(
+            state.clone(),
+            key.clone(),
+            claim,
+            make_render,
+        ));
+    }
+    tracing::debug!(
+        key = %key,
+        elapsed_ms = serve_started.elapsed().as_millis() as u64,
+        outcome = "stale",
+        "stale snapshot served while a re-render runs"
+    );
+    to_response(&rendered)
+}
+
+/// The body of the background re-render task [`stale_serve`] spawns: a
+/// `drop_cached` failure invalidates the snapshot (the next request
+/// answers with the upstream status), anything else leaves it in place
+/// for the next stale request to retry.
+async fn revalidate_stale<F, Fut>(
+    state: AppState,
+    key: String,
+    claim: crate::cache::RevalidateGuard,
+    make_render: F,
+) where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<Rendered, ErrorReply>> + Send + 'static,
+{
+    let generation = claim.generation();
+    let _claim = claim;
+    match tokio::time::timeout(WAIT_FOR_LEADER, make_render()).await {
+        Ok(Ok(rendered)) => {
+            if state
+                .caches
+                .processed_put_guarded(&key, Arc::new(rendered), generation)
+                .await
+                .is_none()
+            {
+                tracing::debug!(
+                    key = %key,
+                    "revalidation result dropped: the key was invalidated while rendering"
+                );
+            }
+        }
+        Ok(Err(err)) => {
+            if err.drop_cached {
+                state.caches.processed_invalidate(&key).await;
+            }
+            tracing::warn!(key = %key, status = %err.status, "revalidation failed");
+        }
+        Err(_) => {}
+    }
+}
+
+/// The outcome of asking for a cold render claim: this request now leads
+/// the render, or a ready answer was produced without rendering (a
+/// published failure verdict, a fresh entry another leader stored, or a
+/// leader that did not finish in time).
+enum ColdClaim {
+    Leader(InlineRenderGuard),
+    Answered(Response),
+}
+
+/// Acquire the inline-render claim of a cold key
+/// ([`Caches::begin_inline_render`]): loop until this request leads or an
+/// in-flight render resolves into an answer instead.
+async fn claim_cold_render(state: &AppState, key: &str, claim_sources: &[String]) -> ColdClaim {
     let claim = loop {
         match state
             .caches
-            .begin_inline_render(&key, claim_sources.clone())
+            .begin_inline_render(key, claim_sources.to_vec())
             .await
         {
             InlineClaim::Leader(claim) => break claim,
+            // A render of this key failed a moment ago: its verdict is the
+            // answer, a second render would fail the same way
+            InlineClaim::Failed { status, message } => {
+                let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+                return ColdClaim::Answered(retryable_render_error(status, &message));
+            }
             InlineClaim::Wait(mut ended) => {
-                // The leader's guard drop is the wake-up. The channel then
-                // carries what the leader did, and keeps it after the
-                // close, so a wake on close still reads the verdict.
+                // The leader's guard drop is the wake-up; the channel keeps
+                // its value after close, so a wake on close still reads the
+                // verdict
                 if tokio::time::timeout(WAIT_FOR_LEADER, ended.changed())
                     .await
                     .is_err()
                 {
                     // A leader this slow is wedged (blocked on the write
                     // lock, say). Answering beats parking the connection
-                    // for as long as the leader lives.
                     tracing::warn!(key = %key, "inline render leader did not finish in time");
-                    return error_response(
+                    return ColdClaim::Answered(error_response_with_retry(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "render in progress, try again",
-                    );
+                        RENDER_RETRY_AFTER_SECS,
+                    ));
                 }
                 match ended.borrow_and_update().clone() {
                     InlineOutcome::Failed { status, message } => {
-                        return error_response(
-                            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-                            &message,
-                        );
+                        let status =
+                            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+                        return ColdClaim::Answered(retryable_render_error(status, &message));
                     }
                     InlineOutcome::Stored => {}
                 }
-                if let Some(rendered) = state.caches.processed_get(&key).await
+                if let Some(rendered) = state.caches.processed_get(key).await
                     && rendered.is_fresh(fumox_core::models::now_ts())
                 {
-                    return to_response(&rendered);
+                    return ColdClaim::Answered(to_response(&rendered));
                 }
             }
         }
     };
+    ColdClaim::Leader(claim)
+}
+
+/// The cold half of [`serve_cached`]: a cache miss renders inline,
+/// single-flighted through the cache's inline-render claim, so a burst on
+/// a just-invalidated key runs one render instead of one per request. A
+/// leader that *failed* publishes the failure, so a broken upstream costs
+/// one render rather than one per waiter.
+async fn cold_serve<F, Fut, S, SFut>(
+    state: &AppState,
+    key: String,
+    key_sources: S,
+    make_render: F,
+    serve_started: Instant,
+) -> Response
+where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<Rendered, ErrorReply>> + Send + 'static,
+    S: FnOnce() -> SFut,
+    SFut: Future<Output = Vec<String>>,
+{
+    // The claim stays mandatory: this key has no entry, so without it an
+    // invalidation landing now would not see the key and the put below
+    // would store pre-change rows as fresh for a full TTL. The claim's
+    // sources are resolved once, here: the waiter loop can run several
+    // times and the lookup is a database query
+    let claim_sources = key_sources().await;
+    let claim = match claim_cold_render(state, &key, &claim_sources).await {
+        ColdClaim::Answered(response) => return response,
+        ColdClaim::Leader(claim) => claim,
+    };
     let generation = claim.generation();
     // The leader gets the same deadline as its waiters: without one it can
-    // hold the claim (and every waiter behind it) for as long as the render
-    // blocks.
+    // hold the claim and every waiter for as long as the render blocks
     let rendered = match tokio::time::timeout(WAIT_FOR_LEADER, make_render()).await {
-        Ok(Ok(rendered)) => rendered,
+        Ok(Ok(rendered)) => {
+            tracing::info!(
+                key = %key,
+                elapsed_ms = serve_started.elapsed().as_millis() as u64,
+                outcome = "miss",
+                "cold render completed"
+            );
+            rendered
+        }
         Ok(Err(err)) => {
-            claim.fail(err.status.as_u16(), err.message.clone());
+            let response = publish_inline_failure(&key, &claim, &err);
             drop(claim);
-            return error_response(err.status, &err.message);
+            return response;
         }
         Err(_) => {
-            claim.fail(
-                StatusCode::SERVICE_UNAVAILABLE.as_u16(),
-                "render timed out".to_string(),
-            );
+            let response = publish_inline_timeout(&key, &claim);
             drop(claim);
-            return error_response(StatusCode::SERVICE_UNAVAILABLE, "render timed out");
+            return response;
         }
     };
-    let rendered = Arc::new(rendered);
+    let response = store_cold_render(state, &key, Arc::new(rendered), generation).await;
+    drop(claim);
+    response
+}
+
+/// The leader's render returned an error: publish it on the claim (so the
+/// waiters answer from the verdict instead of each re-running a render
+/// that is known to fail), then answer the leader with it.
+fn publish_inline_failure(key: &str, claim: &InlineRenderGuard, err: &ErrorReply) -> Response {
+    tracing::warn!(key = %key, status = %err.status, "inline render failed");
+    claim.fail(err.status.as_u16(), err.message.clone());
+    retryable_render_error(err.status, &err.message)
+}
+
+/// The leader's render did not finish within the shared deadline: publish
+/// a retryable timeout verdict on the claim, then answer the leader with
+/// it.
+fn publish_inline_timeout(key: &str, claim: &InlineRenderGuard) -> Response {
+    tracing::warn!(
+        key = %key,
+        deadline_secs = WAIT_FOR_LEADER.as_secs(),
+        "inline render timed out"
+    );
+    claim.fail(
+        StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+        "render timed out".to_string(),
+    );
+    error_response_with_retry(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "render timed out",
+        RENDER_RETRY_AFTER_SECS,
+    )
+}
+
+/// Store a successful cold render (200 only, generation-guarded so an
+/// invalidation that landed mid-render supersedes it) and answer with
+/// what the cache holds afterwards: the stored entry, or the render
+/// itself when the status is not cacheable or the put was refused.
+async fn store_cold_render(
+    state: &AppState,
+    key: &str,
+    rendered: Arc<Rendered>,
+    generation: u64,
+) -> Response {
     let cached = if rendered.status == 200 {
         let stored = state
             .caches
-            .processed_put_guarded(&key, rendered.clone(), generation)
+            .processed_put_guarded(key, rendered.clone(), generation)
             .await;
         if stored.is_none() {
             tracing::debug!(
@@ -720,7 +926,6 @@ where
     } else {
         None
     };
-    drop(claim);
     to_response(cached.as_ref().unwrap_or(&rendered))
 }
 
@@ -728,61 +933,28 @@ where
 /// `limit.count`) → merge → dedup → sort → profile-level cap → encode,
 /// with the serving outcome policy.
 async fn render_sub(state: &AppState, profile: &Profile) -> Result<Rendered, ErrorReply> {
-    let links = profiles::get_sources(&state.pool, &profile.id)
-        .await
-        .map_err(ErrorReply::internal)?;
+    // `sub:{profile_id}`, the identifier the cache and the invalidations
+    // use: every failure below names it
+    let target = format!("sub:{}", profile.id);
+    let members = load_sub_members(state, profile, &target).await?;
 
-    // Load member sources in profile order with one `WHERE id IN (...)`
-    // read: the per-member indexed fetch this replaced ran one query per
-    // source, on the public serving path once per cold render. Disabled or
-    // vanished sources drop out of the output.
-    let member_ids: Vec<&str> = links
+    // An unrecoverable source error short-circuits to the upstream status
+    // code, not cached
+    if let Some(source) = members
         .iter()
-        .map(|(source_id, _)| source_id.as_str())
-        .collect();
-    let loaded = sources::get_many(&state.pool, &member_ids)
-        .await
-        .map_err(ErrorReply::internal)?;
-    let mut members: Vec<(Source, CompiledPipeline)> = Vec::new();
-    for (source_id, _position) in links {
-        let Some(source) = loaded.get(&source_id) else {
-            continue;
-        };
-        if !source.enabled {
-            continue;
-        }
-        let merged = pipeline::merge_configs(source.pipeline.as_ref(), profile.pipeline.as_ref());
-        let compiled = CompiledPipeline::from_json(merged.as_ref()).map_err(|errors| {
-            ErrorReply::corrupted_pipeline(&format!("sub:{}", profile.id), &errors)
-        })?;
-        members.push((source.clone(), compiled));
+        .map(|(source, _)| source)
+        .find(|source| source.error_class == Some(ErrorClass::HttpClient))
+    {
+        return Err(upstream_unavailable_reply(state, source).await);
     }
 
-    // An unrecoverable source error short-circuits the whole profile to
-    // the upstream status code, not cached.
-    for (source, _) in &members {
-        if source.error_class == Some(ErrorClass::HttpClient) {
-            let upstream = last_http_status(state, &source.id).await.unwrap_or(502);
-            return Err(ErrorReply::upstream_unavailable(
-                StatusCode::from_u16(upstream).unwrap_or(StatusCode::BAD_GATEWAY),
-                format!(
-                    "source \"{}\" unavailable: {}",
-                    source.name,
-                    source.last_error.as_deref().unwrap_or("HTTP client error")
-                ),
-            ));
-        }
-    }
-
-    let profile_pipeline =
-        CompiledPipeline::from_json(profile.pipeline.as_ref()).map_err(|errors| {
-            ErrorReply::corrupted_pipeline(&format!("sub:{}", profile.id), &errors)
-        })?;
+    let profile_pipeline = CompiledPipeline::from_json_cached(profile.pipeline.as_ref())
+        .map_err(|errors| ErrorReply::corrupted_pipeline(&target, &errors))?;
 
     let source_ids: Vec<String> = members.iter().map(|(s, _)| s.id.clone()).collect();
     let rows = proxies::list_with_source(&state.pool, &source_ids)
         .await
-        .map_err(ErrorReply::internal)?;
+        .map_err(|err| ErrorReply::internal(&target, err))?;
     let mut by_source: HashMap<String, Vec<proxies::ProxyRow>> = HashMap::new();
     for linked in rows {
         by_source
@@ -791,120 +963,60 @@ async fn render_sub(state: &AppState, profile: &Profile) -> Result<Rendered, Err
             .push(linked.proxy);
     }
 
-    // Profile-level country allowlist: when the profile lists
-    // countries, only proxies whose stored geo fact matches are served.
-    // Proxies without a determined country stay out while the filter is
-    // active, "only these countries" means confirmed facts, not guesses.
-    let allowed_countries: Option<std::collections::HashSet<String>> =
-        if profile.countries.is_empty() {
-            None
-        } else {
-            Some(
-                profile
-                    .countries
-                    .iter()
-                    .map(|code| code.trim().to_ascii_uppercase())
-                    .filter(|code| !code.is_empty())
-                    .collect(),
-            )
-        };
-
-    let mut all: Vec<Candidate> = Vec::new();
-    let mut loaded_statuses: Vec<ProxyStatus> = Vec::new();
-    let mut any_stale = false;
-    let mut any_parse_error = false;
-
-    for (position, (source, compiled)) in members.iter().enumerate() {
-        match source.error_class {
-            None => {}
-            Some(ErrorClass::Network) | Some(ErrorClass::HttpServer) => any_stale = true,
-            Some(ErrorClass::ParseError) => any_parse_error = true,
-            Some(ErrorClass::HttpClient) => unreachable!("handled above"),
-        }
-        let rows = by_source.remove(&source.id).unwrap_or_default();
-        let mut candidates = rows_to_candidates(rows, position as i64);
-        if let Some(allowed) = &allowed_countries {
-            candidates.retain(|c| {
-                c.geo_country
-                    .as_deref()
-                    .is_some_and(|code| allowed.contains(&code.to_ascii_uppercase()))
-            });
-        }
-        loaded_statuses.extend(candidates.iter().map(|c| c.status));
-        // Full per-source run, not just the per-source steps: the source's
-        // own `limit.count` caps that source's contribution, and the
-        // profile-level cap is applied again to the merged list below.
-        // Running the cap only in the sort-winning `finalize` would make a
-        // source's limit conditional on that same source also setting an
-        // explicit `sort`, while `/src` (one source, one `apply`) always
-        // honoured it.
-        all.extend(compiled.apply(candidates, &state.geo).await);
-    }
-    // "All proxies quarantined/removed" verdict: the profile
-    // does hold proxies, but every one of them was dropped by a health
-    // filter. Only the two hidden tiers count: `ready` is a served tier, a
-    // verified proxy is not part of the "everything is hidden" story (and
-    // neither is a proxy a `filter`/ASN/drop rule removed, which is a
-    // configuration fact the operator reads in the pipeline, not a health
-    // one).
-    let all_quarantined = !loaded_statuses.is_empty()
-        && all.is_empty()
-        && loaded_statuses
-            .iter()
-            .all(|status| matches!(status, ProxyStatus::Quarantine | ProxyStatus::Removed));
+    let allowed = allowed_countries(profile);
+    let mut merged =
+        merge_sub_candidates(&members, &mut by_source, allowed.as_ref(), &state.geo).await;
+    let quarantined = all_quarantined(&merged.loaded_statuses, &merged.all);
 
     // Global sort: the profile's explicit `sort` wins, otherwise the first
-    // source (in profile order) that set one, otherwise source order.
+    // source (in profile order) that set one, otherwise source order
     let source_sort = members
         .iter()
-        .find(|(_, compiled)| compiled.sort_explicit)
+        .find(|(_, compiled)| compiled.sort_explicit())
         .map(|(source, _)| source)
-        .filter(|_| !profile_pipeline.sort_explicit)
+        .filter(|_| !profile_pipeline.sort_explicit())
         .and_then(|source| source.pipeline.as_ref())
         .and_then(|pipeline| pipeline.get("sort"))
         .cloned();
-    // The post-merge step runs with the profile's own pipeline, plus that
-    // sort section: `finalize` caps the list it is given, and a cap that
-    // reached the merged list from a *source* pipeline would truncate every
-    // other source's proxies too. Each source's cap was already applied to
-    // that source's own contribution by `apply` above.
-    let finalizer = CompiledPipeline::from_json(
+    // The post-merge step runs with the profile's own pipeline plus that
+    // sort section: `finalize` caps the list it is given, and a cap
+    // reaching the merged list from a *source* pipeline would truncate
+    // every other source's proxies too. Each source's cap was already
+    // applied to its own contribution by `apply` above
+    let finalizer = CompiledPipeline::from_json_cached(
         finalize_config(profile.pipeline.as_ref(), source_sort).as_ref(),
     )
-    .map_err(|errors| ErrorReply::corrupted_pipeline(&format!("sub:{}", profile.id), &errors))?;
-    finalizer.finalize(&mut all);
+    .map_err(|errors| ErrorReply::corrupted_pipeline(&target, &errors))?;
+    finalizer.finalize(&mut merged.all);
 
-    // The metadata block goes only into plain uri_list output: base64 blobs
-    // must stay decodable to a bare list (the block would double-encode as
-    // base64 text), and structured formats have their own document shape.
-    let interval_hours: u64 = update_interval_hours(&members).parse().unwrap_or(1);
-    let (body, content_type) = encode(&all, profile.output_format, || {
-        url_list_header_block(&profile.name, interval_hours, all.len())
+    // The metadata block goes only into plain uri_list output: base64
+    // blobs must stay decodable to a bare list (the block would
+    // double-encode as base64 text), structured formats have their own
+    // document shape
+    let interval = update_interval_hours(&members);
+    let interval_hours: u64 = interval.parse().unwrap_or(1);
+    let (body, content_type, skipped_entries) = encode(&merged.all, profile.output_format, || {
+        url_list_header_block(&profile.name, Some(interval_hours), merged.all.len())
     });
+    let health_warning = if merged.any_parse_error {
+        Some("parse-error")
+    } else if quarantined {
+        Some("all-proxies-quarantined")
+    } else {
+        None
+    };
+    let extra_headers = sub_render_headers(
+        profile,
+        &interval,
+        merged.any_stale,
+        health_warning,
+        skipped_entries,
+    );
+    merged.skipped.log();
 
-    let mut extra_headers: Vec<(String, String)> = vec![
-        ("profile-title".to_string(), profile.name.clone()),
-        (
-            "profile-update-interval".to_string(),
-            update_interval_hours(&members),
-        ),
-    ];
-    if any_stale {
-        extra_headers.push(("X-Fumox-Stale".to_string(), "true".to_string()));
-    }
-    if any_parse_error {
-        extra_headers.push(("X-Fumox-Warning".to_string(), "parse-error".to_string()));
-    } else if all_quarantined {
-        extra_headers.push((
-            "X-Fumox-Warning".to_string(),
-            "all-proxies-quarantined".to_string(),
-        ));
-    }
-
-    // The shortest member TTL bounds how long a cached render stays
-    // fresh; the freshness cap is smaller than every fallback in
-    // [`min_member_ttl`], so the empty-member case lands on the cap the
-    // way the former inline 60-second default did.
+    // The shortest member TTL bounds how long a cached render stays fresh;
+    // the freshness cap is smaller than every [`min_member_ttl`] fallback,
+    // so the empty-member case lands on the cap
     let min_ttl = min_member_ttl(&members);
     Ok(Rendered {
         status: 200,
@@ -916,56 +1028,239 @@ async fn render_sub(state: &AppState, profile: &Profile) -> Result<Rendered, Err
     })
 }
 
+/// The member sources of one `/sub` render, in profile order, each with
+/// its compiled pipeline (the source's pipeline merged under the
+/// profile's). Disabled or vanished sources drop out of the output.
+async fn load_sub_members(
+    state: &AppState,
+    profile: &Profile,
+    target: &str,
+) -> Result<Vec<(Source, Arc<CompiledPipeline>)>, ErrorReply> {
+    let links = profiles::get_sources(&state.pool, &profile.id)
+        .await
+        .map_err(|err| ErrorReply::internal(target, err))?;
+
+    // One `WHERE id IN (...)` read instead of one indexed fetch per
+    // member, on the public serving path once per cold render
+    let member_ids: Vec<&str> = links
+        .iter()
+        .map(|(source_id, _)| source_id.as_str())
+        .collect();
+    let loaded = sources::get_many(&state.pool, &member_ids)
+        .await
+        .map_err(|err| ErrorReply::internal(target, err))?;
+    let mut members: Vec<(Source, Arc<CompiledPipeline>)> = Vec::new();
+    for (source_id, _position) in links {
+        let Some(source) = loaded.get(&source_id) else {
+            continue;
+        };
+        if !source.enabled {
+            continue;
+        }
+        let merged = pipeline::merge_configs(source.pipeline.as_ref(), profile.pipeline.as_ref());
+        let compiled = CompiledPipeline::from_json_cached(merged.as_ref())
+            .map_err(|errors| ErrorReply::corrupted_pipeline(target, &errors))?;
+        members.push((source.clone(), compiled));
+    }
+    Ok(members)
+}
+
+/// The profile-level country allowlist: when the profile lists countries,
+/// only proxies whose stored geo fact matches are served. Proxies without
+/// a determined country stay out while the filter is active, "only these
+/// countries" means confirmed facts. `None` disables the filter.
+fn allowed_countries(profile: &Profile) -> Option<std::collections::HashSet<String>> {
+    if profile.countries.is_empty() {
+        return None;
+    }
+    Some(
+        profile
+            .countries
+            .iter()
+            .map(|code| code.trim().to_ascii_uppercase())
+            .filter(|code| !code.is_empty())
+            .collect(),
+    )
+}
+
+/// What one `/sub` render accumulates: the merged candidates, the health
+/// tiers held *before* the country filter (the quarantine verdict reads
+/// them), the source-health flags for the response headers, the skipped
+/// corrupt rows.
+struct SubMerge {
+    all: Vec<Candidate>,
+    loaded_statuses: Vec<ProxyStatus>,
+    any_stale: bool,
+    any_parse_error: bool,
+    skipped: SkippedRows,
+}
+
+/// Run every member's rows through its own pipeline and merge the results
+/// in profile order. The tiers are recorded before the country filter is
+/// applied, so proxies the allowlist removed must not make an alive
+/// source look quarantined (nor a quarantined one look healthy).
+async fn merge_sub_candidates(
+    members: &[(Source, Arc<CompiledPipeline>)],
+    by_source: &mut HashMap<String, Vec<proxies::ProxyRow>>,
+    allowed_countries: Option<&std::collections::HashSet<String>>,
+    geo: &GeoResolver,
+) -> SubMerge {
+    let mut merged = SubMerge {
+        all: Vec::new(),
+        loaded_statuses: Vec::new(),
+        any_stale: false,
+        any_parse_error: false,
+        skipped: SkippedRows::default(),
+    };
+    for (position, (source, compiled)) in members.iter().enumerate() {
+        match source.error_class {
+            None => {}
+            Some(ErrorClass::Network) | Some(ErrorClass::HttpServer) => merged.any_stale = true,
+            // The last payload could not be stored: what is served is
+            // older than the feed, exactly like an unreachable upstream
+            Some(ErrorClass::Storage) => merged.any_stale = true,
+            Some(ErrorClass::ParseError) => merged.any_parse_error = true,
+            Some(ErrorClass::HttpClient) => unreachable!("handled above"),
+        }
+        let rows = by_source.remove(&source.id).unwrap_or_default();
+        let mut candidates = rows_to_candidates(rows, position as i64, &mut merged.skipped);
+        // Pre-filter tiers, the same bookkeeping `render_src` does: the
+        // "everything is hidden" verdict is about the sources' health
+        merged
+            .loaded_statuses
+            .extend(candidates.iter().map(|c| c.status));
+        if let Some(allowed) = allowed_countries {
+            pipeline::retain_allowed_countries(&mut candidates, allowed);
+        }
+        // Full per-source run, not just the per-source steps: the source's
+        // own `limit.count` caps its contribution, and running the cap only
+        // in the sort-winning `finalize` would make a source's limit
+        // conditional on that source also setting an explicit `sort`, while
+        // `/src` (one source, one `apply`) always honoured it
+        merged.all.extend(compiled.apply(candidates, geo).await);
+    }
+    merged
+}
+
+/// The "all proxies quarantined/removed" verdict shared by `/sub` and
+/// `/src`: the endpoint holds proxies, but every one of them was dropped
+/// by a health filter. Only the two hidden tiers count; a proxy a
+/// `filter`/ASN/drop rule removed is a configuration fact the operator
+/// reads in the pipeline, not a health one.
+fn all_quarantined(loaded_statuses: &[ProxyStatus], served: &[Candidate]) -> bool {
+    !loaded_statuses.is_empty()
+        && served.is_empty()
+        && loaded_statuses
+            .iter()
+            .all(|status| matches!(status, ProxyStatus::Quarantine | ProxyStatus::Removed))
+}
+
+/// The HTTP headers of one `/sub` render: the subscription title pair
+/// (mihomo convention), the stale flag, the warning table, the
+/// skipped-entries count. The name is user input and becomes an HTTP
+/// header value: line breaks are killed so a crafted name cannot split
+/// the header (the body block applies the same sanitisation).
+fn sub_render_headers(
+    profile: &Profile,
+    interval: &str,
+    any_stale: bool,
+    health_warning: Option<&'static str>,
+    skipped_entries: usize,
+) -> Vec<(String, String)> {
+    let mut extra_headers: Vec<(String, String)> = vec![
+        (
+            "profile-title".to_string(),
+            profile.name.replace(['\n', '\r'], " "),
+        ),
+        ("profile-update-interval".to_string(), interval.to_string()),
+    ];
+    if any_stale {
+        extra_headers.push(("X-Fumox-Stale".to_string(), "true".to_string()));
+    }
+    let mut warnings: Vec<&str> = Vec::new();
+    if let Some(warning) = health_warning {
+        warnings.push(warning);
+    }
+    if skipped_entries > 0 {
+        warnings.push("incompatible-entries-skipped");
+    }
+    if !warnings.is_empty() {
+        extra_headers.push(("X-Fumox-Warning".to_string(), warnings.join(", ")));
+    }
+    if skipped_entries > 0 {
+        extra_headers.push(("X-Fumox-Skipped".to_string(), skipped_entries.to_string()));
+    }
+    extra_headers
+}
+
 /// Render a single source for `/src/{id}`: the source's own pipeline,
 /// always the plain URI-list format.
 async fn render_src(state: &AppState, source: &Source) -> Result<Rendered, ErrorReply> {
     if source.error_class == Some(ErrorClass::HttpClient) {
-        let upstream = last_http_status(state, &source.id).await.unwrap_or(502);
-        return Err(ErrorReply::upstream_unavailable(
-            StatusCode::from_u16(upstream).unwrap_or(StatusCode::BAD_GATEWAY),
-            format!(
-                "source \"{}\" unavailable: {}",
-                source.name,
-                source.last_error.as_deref().unwrap_or("HTTP client error")
-            ),
-        ));
+        return Err(upstream_unavailable_reply(state, source).await);
     }
 
-    let compiled = CompiledPipeline::from_json(source.pipeline.as_ref())
+    let compiled = CompiledPipeline::from_json_cached(source.pipeline.as_ref())
         .map_err(|errors| ErrorReply::corrupted_pipeline(&format!("src:{}", source.id), &errors))?;
 
     let rows = proxies::list_with_source(&state.pool, std::slice::from_ref(&source.id))
         .await
-        .map_err(ErrorReply::internal)?;
-    let mut candidates =
-        rows_to_candidates(rows.into_iter().map(|linked| linked.proxy).collect(), 0);
-    // /src serves only health-checked, currently-live proxies: rows that
-    // were never probed (unknown), quarantined or removed stay out even
-    // when the pipeline's health filter would let them through. `ready`
-    // (the tunnel-verified tier) is a live tier too, a verified proxy
-    // must not vanish from client output the
-    // moment T2 promotes it.
+        .map_err(|err| ErrorReply::internal(&format!("src:{}", source.id), err))?;
+    let mut skipped = SkippedRows::default();
+    let mut candidates = rows_to_candidates(
+        rows.into_iter().map(|linked| linked.proxy).collect(),
+        0,
+        &mut skipped,
+    );
+    // Pre-filter tiers: the "everything is hidden" verdict is about the
+    // source's health, not about what a filter removed
+    let loaded_statuses: Vec<ProxyStatus> = candidates.iter().map(|c| c.status).collect();
+    // /src serves only health-checked, currently-live proxies: unknown
+    // (never probed), quarantined or removed stay out even when the
+    // pipeline's health filter would let them through. `ready` is a live
+    // tier too, a verified proxy must not vanish the moment T2 promotes
+    // it
     candidates.retain(|c| matches!(c.status, ProxyStatus::Alive | ProxyStatus::Ready));
     let out = compiled.apply(candidates, &state.geo).await;
 
-    // Same ttl-derived interval rule as the sub profile: whole hours
-    // rounded up from the source TTL, at least 1.
+    let all_quarantined = all_quarantined(&loaded_statuses, &out);
+
+    // Whole hours rounded up from the source TTL, at least 1
     let interval_hours = whole_hours(source.cache_ttl_seconds);
-    let (body, content_type) = encode(&out, OutputFormat::UriList, || {
-        url_list_header_block(&source.name, interval_hours as u64, out.len())
+    let (body, content_type, skipped_entries) = encode(&out, OutputFormat::UriList, || {
+        url_list_header_block(&source.name, Some(interval_hours as u64), out.len())
     });
 
     let mut extra_headers: Vec<(String, String)> = Vec::new();
+    let mut warnings: Vec<&str> = Vec::new();
     match source.error_class {
         None => {}
         Some(ErrorClass::Network) | Some(ErrorClass::HttpServer) => {
             extra_headers.push(("X-Fumox-Stale".to_string(), "true".to_string()));
         }
+        // The stored rows are older than the feed: the output is stale,
+        // the upstream is fine
+        Some(ErrorClass::Storage) => {
+            extra_headers.push(("X-Fumox-Stale".to_string(), "true".to_string()));
+        }
         Some(ErrorClass::ParseError) => {
-            extra_headers.push(("X-Fumox-Warning".to_string(), "parse-error".to_string()));
+            warnings.push("parse-error");
         }
         Some(ErrorClass::HttpClient) => unreachable!("handled above"),
     }
+    if all_quarantined {
+        warnings.push("all-proxies-quarantined");
+    }
+    if skipped_entries > 0 {
+        warnings.push("incompatible-entries-skipped");
+    }
+    if !warnings.is_empty() {
+        extra_headers.push(("X-Fumox-Warning".to_string(), warnings.join(", ")));
+    }
+    if skipped_entries > 0 {
+        extra_headers.push(("X-Fumox-Skipped".to_string(), skipped_entries.to_string()));
+    }
+    skipped.log();
 
     Ok(Rendered {
         status: 200,
@@ -978,10 +1273,10 @@ async fn render_src(state: &AppState, source: &Source) -> Result<Rendered, Error
     })
 }
 
-/// In-process preview of a profile's output for the admin card ,
-/// renders exactly what `/sub` would serve, without an
-/// HTTP round trip to self, and returns the first `max_lines` lines.
-/// Base64 output is decoded so the preview stays readable.
+/// In-process preview of a profile's output for the admin card: renders
+/// exactly what `/sub` would serve, without an HTTP round trip to self,
+/// and returns the first `max_lines` lines. Base64 output is decoded so
+/// the preview stays readable.
 pub(crate) async fn preview_sub(
     state: &AppState,
     profile: &Profile,
@@ -999,22 +1294,60 @@ pub(crate) async fn preview_sub(
     Ok(text.lines().take(max_lines).map(str::to_string).collect())
 }
 
-/// Map DB rows to pipeline candidates; corrupt rows are logged and skipped
-/// (errors never abort a rendering).
-fn rows_to_candidates(rows: Vec<proxies::ProxyRow>, source_position: i64) -> Vec<Candidate> {
+/// Proxy rows that could not be turned into a candidate.
+///
+/// A corrupt row is skipped instead of failing the whole render, but it is
+/// a row the subscriber does not get: one summary line per render, not one
+/// log line per broken row.
+#[derive(Default)]
+struct SkippedRows {
+    count: u64,
+    first_id: Option<i64>,
+    first_error: Option<String>,
+}
+
+impl SkippedRows {
+    fn note(&mut self, proxy_id: i64, error: &str) {
+        self.count += 1;
+        if self.first_id.is_none() {
+            self.first_id = Some(proxy_id);
+            self.first_error = Some(error.to_string());
+        }
+    }
+
+    fn log(&self) {
+        if self.count == 0 {
+            return;
+        }
+        tracing::warn!(
+            skipped = self.count,
+            first_proxy_id = self.first_id.unwrap_or_default(),
+            first_error = self.first_error.as_deref().unwrap_or_default(),
+            "proxy rows skipped during rendering"
+        );
+    }
+}
+
+/// Map DB rows to pipeline candidates; corrupt rows are counted and
+/// skipped (errors never abort a rendering).
+fn rows_to_candidates(
+    rows: Vec<proxies::ProxyRow>,
+    source_position: i64,
+    skipped: &mut SkippedRows,
+) -> Vec<Candidate> {
     let mut candidates = Vec::with_capacity(rows.len());
     for row in rows {
         let entry = match row.to_entry() {
             Ok(entry) => entry,
             Err(err) => {
-                tracing::warn!(proxy_id = row.id, error = %err, "skipping corrupt proxy row");
+                skipped.note(row.id, &err.to_string());
                 continue;
             }
         };
         let status = match row.status.parse::<ProxyStatus>() {
             Ok(status) => status,
             Err(err) => {
-                tracing::warn!(proxy_id = row.id, error = %err, "skipping proxy with unknown status");
+                skipped.note(row.id, &err.to_string());
                 continue;
             }
         };
@@ -1024,52 +1357,78 @@ fn rows_to_candidates(rows: Vec<proxies::ProxyRow>, source_position: i64) -> Vec
             status,
             latency_ms: row.latency_ms,
             geo_country: row.geo_country.clone(),
-            geo_asn: row.geo_asn.clone(),
+            // The stored `AS{n}` spelling parses exactly once, here: the
+            // pipeline compares plain numbers downstream
+            geo_asn: row.geo_asn.as_deref().and_then(pipeline::asn_number),
+            // The speed/trace facts of the row, read as stored
+            speed_mbps: row.speed_mbps,
+            speed_at: row.speed_at,
+            cf_colo: row.cf_colo.clone(),
+            cf_loc: row.cf_loc.clone(),
+            cf_warp: row.cf_warp.clone(),
+            egress_country: row.egress_country.clone(),
+            egress_asn: row.egress_asn.as_deref().and_then(pipeline::asn_number),
         });
     }
     candidates
 }
 
 /// Serialize candidates into the profile's output format. The
-/// `header_block` closure supplies the url_list metadata comments; it is
-/// only invoked (and only prepended) for the plain uri_list format.
+/// `header_block` closure supplies the url_list metadata comments, invoked
+/// only for the plain uri_list format.
+///
+/// The third value is the number of entries the format cannot express (see
+/// [`fumox_core::formats::skipped_count`]): the response says so instead of
+/// quietly serving a shorter list than the pipeline produced.
 fn encode(
     candidates: &[Candidate],
     format: OutputFormat,
     mut header_block: impl FnMut() -> String,
-) -> (Vec<u8>, String) {
+) -> (Vec<u8>, String, usize) {
+    let entries: Vec<fumox_core::models::ProxyEntry> =
+        candidates.iter().map(|c| c.entry.clone()).collect();
+    let skipped = fumox_core::formats::skipped_count(format, &entries);
     match format {
         OutputFormat::UriList => {
             // The block already ends with a newline; empty candidate lists
-            // yield just the block itself (with `nodes count: 0`).
+            // yield just the block (with `nodes count: 0`)
             let body = match header_block() {
                 block if block.is_empty() => uri_lines(candidates),
                 block => format!("{block}{}", uri_lines(candidates)),
             };
-            (body.into_bytes(), "text/plain; charset=utf-8".to_string())
+            (
+                body.into_bytes(),
+                "text/plain; charset=utf-8".to_string(),
+                skipped,
+            )
         }
         OutputFormat::Base64 => (
             base64::engine::general_purpose::STANDARD
                 .encode(uri_lines(candidates).as_bytes())
                 .into_bytes(),
             "text/plain; charset=utf-8".to_string(),
+            skipped,
         ),
         OutputFormat::Clash => {
-            let entries: Vec<fumox_core::models::ProxyEntry> =
-                candidates.iter().map(|c| c.entry.clone()).collect();
+            let body = fumox_core::formats::clash::encode_clash(&entries);
+            // The count inside the document too: a YAML comment survives a
+            // copy-pasted file, where the response headers are long gone
+            let body = if skipped > 0 {
+                format!("# skipped: {skipped} (unsupported scheme)\n{body}")
+            } else {
+                body
+            };
             (
-                fumox_core::formats::clash::encode_clash(&entries).into_bytes(),
+                body.into_bytes(),
                 "text/yaml; charset=utf-8".to_string(),
+                skipped,
             )
         }
-        OutputFormat::SingBox => {
-            let entries: Vec<fumox_core::models::ProxyEntry> =
-                candidates.iter().map(|c| c.entry.clone()).collect();
-            (
-                fumox_core::formats::singbox::encode_singbox(&entries).into_bytes(),
-                "application/json; charset=utf-8".to_string(),
-            )
-        }
+        OutputFormat::SingBox => (
+            fumox_core::formats::singbox::encode_singbox(&entries).into_bytes(),
+            "application/json; charset=utf-8".to_string(),
+            skipped,
+        ),
     }
 }
 
@@ -1084,19 +1443,27 @@ fn uri_lines(candidates: &[Candidate]) -> String {
 
 /// Metadata header block prefixed to every plain url_list output (`/sub`
 /// with uri_list format, `/src`, the alive export): the HTTP headers
-/// `profile-title`/`profile-update-interval` carry the same facts, but a
-/// copy-pasted or downloaded file loses them, the comment lines survive.
-/// Key names follow the de-facto subscription-header convention (mihomo,
-/// Stash, subconverter); URI-list parsers skip `#` lines, so the block is
-/// inert for clients (and for another fumox consuming it as a source).
-pub(crate) fn url_list_header_block(title: &str, interval_hours: u64, count: usize) -> String {
+/// carry the same facts, but a downloaded file loses them, the comment
+/// lines survive. Key names follow the de-facto subscription-header
+/// convention (mihomo, Stash, subconverter); URI-list parsers skip `#`
+/// lines, so the block is inert for clients. `interval_hours` is the
+/// TTL-derived schedule; `None` omits the interval line, the exports have
+/// no TTL to derive one from and a made-up schedule would mislead.
+pub(crate) fn url_list_header_block(
+    title: &str,
+    interval_hours: Option<u64>,
+    count: usize,
+) -> String {
     // Title comes from a user-editable name: kill newlines so a crafted
-    // name cannot inject forged comment lines into the output.
+    // name cannot inject forged comment lines
     let title = title.replace(['\n', '\r'], " ");
     let timestamp = fmt_rfc3339_utc(fumox_core::models::now_ts());
+    let interval = interval_hours
+        .map(|hours| format!("# profile-update-interval: {hours}\n"))
+        .unwrap_or_default();
     format!(
         "# profile-title: {title}\n\
-         # profile-update-interval: {interval_hours}\n\
+         {interval}\
          # nodes count: {count}\n\
          # generated by: fumox {} at {timestamp}\n",
         env!("CARGO_PKG_VERSION"),
@@ -1104,20 +1471,19 @@ pub(crate) fn url_list_header_block(title: &str, interval_hours: u64, count: usi
 }
 
 /// The pipeline config the merged-list `finalize` step runs with: the
-/// profile's own config, plus the `sort` section of the source that won the
-/// sort contest when the profile does not set one.
+/// profile's own config, plus the `sort` section of the source that won
+/// the sort contest when the profile does not set one.
 ///
 /// Rebuilt from JSON rather than reusing the winning source's compiled
 /// pipeline: `finalize` dedups, sorts *and* applies `limit.count`, and a
 /// source's cap must bound that source's own contribution (applied by
-/// `apply` per source), not the whole merged profile. The remaining sections
-/// are inert in `finalize`.
+/// `apply` per source), not the whole merged profile.
 fn finalize_config(
     profile_pipeline: Option<&serde_json::Value>,
     source_sort: Option<serde_json::Value>,
 ) -> Option<serde_json::Value> {
-    // The profile's config was already validated above (`profile_pipeline`),
-    // so it is either absent, `null` or an object here.
+    // The profile's config was already validated above, so it is either
+    // absent, `null` or an object here
     let mut config = match profile_pipeline {
         None | Some(serde_json::Value::Null) => serde_json::json!({ "version": 1 }),
         Some(value) => value.clone(),
@@ -1130,12 +1496,11 @@ fn finalize_config(
     Some(config)
 }
 
-/// The shortest member-source cache TTL in seconds, at least 1; a
-/// profile with no member sources has no TTL to take the minimum of and
-/// falls back to one hour. Both the render freshness window and the
-/// `profile-update-interval` derive from this single computation over
-/// the same members list.
-fn min_member_ttl(members: &[(Source, CompiledPipeline)]) -> i64 {
+/// The shortest member-source cache TTL in seconds, at least 1; a profile
+/// with no member sources falls back to one hour. Both the render
+/// freshness window and the `profile-update-interval` derive from this
+/// single computation.
+fn min_member_ttl(members: &[(Source, Arc<CompiledPipeline>)]) -> i64 {
     members
         .iter()
         .map(|(s, _)| s.cache_ttl_seconds)
@@ -1150,25 +1515,67 @@ fn whole_hours(ttl_seconds: i64) -> i64 {
     (ttl_seconds.max(1) + 3599) / 3600
 }
 
-/// `profile-update-interval` in whole hours (mihomo convention), rounded
-/// up from the shortest member-source TTL, at least 1.
-fn update_interval_hours(members: &[(Source, CompiledPipeline)]) -> String {
+fn update_interval_hours(members: &[(Source, Arc<CompiledPipeline>)]) -> String {
     whole_hours(min_member_ttl(members)).to_string()
 }
 
 /// The upstream HTTP status of the source's latest fetch attempt, for the
 /// "return the original code" policy.
+///
+/// `None` means the real status is unknown; the caller substitutes 502,
+/// and that guess is logged.
 async fn last_http_status(state: &AppState, source_id: &str) -> Option<u16> {
-    let rows = fetch_log::recent_for_source(&state.pool, source_id, 1)
-        .await
-        .ok()?;
-    let status = rows.first()?.http_status?;
+    let rows = match fetch_log::recent_for_source(&state.pool, source_id, 1).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(
+                source_id,
+                error = %err,
+                "the upstream status is unknown: the fetch log could not be read"
+            );
+            return None;
+        }
+    };
+    let Some(status) = rows.first().and_then(|row| row.http_status) else {
+        tracing::warn!(
+            source_id,
+            "the upstream status is unknown: the last fetch attempt recorded no HTTP status"
+        );
+        return None;
+    };
     u16::try_from(status).ok()
 }
 
+/// The reply for a source whose last fetch failed with an unrecoverable
+/// client error: the upstream status is the answer, and a cached snapshot
+/// must not keep masking it. Shared by `/sub` and `/src` so both classify
+/// the failure the same way.
+async fn upstream_unavailable_reply(state: &AppState, source: &Source) -> ErrorReply {
+    let upstream = last_http_status(state, &source.id).await.unwrap_or(502);
+    ErrorReply::upstream_unavailable(
+        StatusCode::from_u16(upstream).unwrap_or(StatusCode::BAD_GATEWAY),
+        format!(
+            "source \"{}\" unavailable: {}",
+            source.name,
+            source.last_error.as_deref().unwrap_or("HTTP client error")
+        ),
+    )
+}
+
+/// The token of an `Authorization: Bearer <token>` header.
+///
+/// The scheme is compared case-insensitively (RFC 7235 makes the scheme
+/// case-insensitive, and clients spell it `bearer` as often as `Bearer`);
+/// the token itself is taken as is, since it is compared verbatim against
+/// the stored hash.
 fn bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    value.strip_prefix("Bearer ").map(str::to_string)
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then(|| token.to_string())
 }
 
 pub(crate) fn to_response(rendered: &Rendered) -> Response {
@@ -1201,6 +1608,36 @@ pub(crate) fn error_response(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 
+/// [`error_response`] with a `Retry-After` header in whole seconds: the
+/// refusals a client can do nothing about but wait (an exhausted
+/// rate-limit window, a render still in progress) name the horizon.
+pub(crate) fn error_response_with_retry(
+    status: StatusCode,
+    message: &str,
+    retry_after_secs: u64,
+) -> Response {
+    let mut response = error_response(status, message);
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(retry_after_secs));
+    response
+}
+
+/// Seconds a client is told to wait before retrying a 503 from the render
+/// machinery: far under [`WAIT_FOR_LEADER`], the next attempt may find the
+/// leader finished and the entry stored.
+const RENDER_RETRY_AFTER_SECS: u64 = 5;
+
+/// A published render failure served to a waiter: a 503 verdict is
+/// retryable and names the horizon, any other status is the upstream's
+/// answer and carries nothing extra.
+fn retryable_render_error(status: StatusCode, message: &str) -> Response {
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        return error_response_with_retry(status, message, RENDER_RETRY_AFTER_SECS);
+    }
+    error_response(status, message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1211,18 +1648,19 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    async fn test_state() -> AppState {
+    async fn test_state() -> (fumox_core::tempdir_lite::TempDir, AppState) {
         state_with_limits(PublicRateLimits::unlimited()).await
     }
 
     /// A state whose public rate limiters use the given window sizes, with
-    /// the backing pool returned so tests can close or probe it directly.
-    async fn state_and_pool_with_limits(limits: PublicRateLimits) -> (AppState, DbPool) {
-        let dir =
-            std::env::temp_dir().join(format!("fumox-serve-test-{}", fumox_core::models::new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    /// the backing pool and the scratch `TempDir` returned: the binding
+    /// must outlive the test (`let (_dir, state) = …`).
+    async fn state_and_pool_with_limits(
+        limits: PublicRateLimits,
+    ) -> (fumox_core::tempdir_lite::TempDir, AppState, DbPool) {
+        let dir = fumox_core::tempdir_lite::TempDir::new("serve-test");
         let cfg = fumox_core::config::DatabaseConfig {
-            path: dir.join("test.db"),
+            path: dir.path().join("test.db"),
             ..Default::default()
         };
         let pool = fumox_core::db::connect_pool(&cfg).await.unwrap();
@@ -1232,29 +1670,55 @@ mod tests {
             ..Default::default()
         };
         (
+            dir,
             AppState::new(
                 pool.clone(),
                 Caches::new(),
                 Arc::new(GeoResolver::new(&geo_cfg)),
                 limits,
                 Vec::new(),
+                fumox_core::config::TrustedHeader::None,
                 Vec::new(),
-                fumox_core::config::ServerConfig::default().export_max_rows,
+                crate::alive_export::ExportState::new(
+                    fumox_core::config::ServerConfig::default().export_max_rows,
+                    crate::alive_export::TokenCache::new(),
+                ),
             ),
             pool,
         )
     }
 
     /// A state whose public rate limiters use the given window sizes.
-    async fn state_with_limits(limits: PublicRateLimits) -> AppState {
-        state_and_pool_with_limits(limits).await.0
+    async fn state_with_limits(
+        limits: PublicRateLimits,
+    ) -> (fumox_core::tempdir_lite::TempDir, AppState) {
+        let (dir, state, _pool) = state_and_pool_with_limits(limits).await;
+        (dir, state)
     }
 
-    /// Perform one GET carrying a peer-address extension, the public
-    /// rate-limit middleware keys on it. The extension is inserted exactly
-    /// the way `into_make_service_with_connect_info` does in production
-    /// (`ConnectInfo<SocketAddr>`), so the test fails if the middleware
-    /// ever reads the wrong extension type again.
+    /// A public app plus the dedicated `/healthz` pool over the same temp
+    /// database, for the tests that exercise the liveness endpoint.
+    async fn healthz_app(
+        limits: PublicRateLimits,
+    ) -> (
+        fumox_core::tempdir_lite::TempDir,
+        Router,
+        DbPool,
+        HealthPool,
+    ) {
+        let (dir, state, pool) = state_and_pool_with_limits(limits).await;
+        let cfg = fumox_core::config::DatabaseConfig {
+            path: dir.path().join("healthz.db"),
+            ..Default::default()
+        };
+        let health = HealthPool::dedicated(&cfg).await.unwrap();
+        let app = public_app(state, health.clone());
+        (dir, app, pool, health)
+    }
+
+    /// One GET carrying the `ConnectInfo<SocketAddr>` extension exactly the
+    /// way `into_make_service_with_connect_info` does in production, so the
+    /// middleware cannot silently read the wrong extension type.
     async fn get_with_ip(app: Router, uri: &str, ip: &str) -> StatusCode {
         let mut request = Request::builder().uri(uri).body(Body::empty()).unwrap();
         request.extensions_mut().insert(ConnectInfo(
@@ -1263,12 +1727,25 @@ mod tests {
         app.oneshot(request).await.unwrap().status()
     }
 
-    /// Requests without connect info (embedded runtimes) must pass through
+    /// The same request, but the answer body instead of the status.
+    async fn body_with_ip(app: Router, uri: &str, ip: &str) -> String {
+        let mut request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        request.extensions_mut().insert(ConnectInfo(
+            format!("{ip}:1").parse::<SocketAddr>().unwrap(),
+        ));
+        let response = app.oneshot(request).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// Requests without connect info (embedded runtimes) pass through
     /// uncounted: with a ceiling of 1, three extension-less requests all
     /// reach the handler instead of tripping the limiter.
     #[tokio::test]
     async fn requests_without_connect_info_pass_through_uncounted() {
-        let state = state_with_limits(PublicRateLimits::new(1, 1)).await;
+        let (_dir, state) = state_with_limits(PublicRateLimits::new(1, 1)).await;
         let app = router(state);
         for _ in 0..3 {
             let response = app
@@ -1290,9 +1767,8 @@ mod tests {
     /// a healthy instance.
     #[tokio::test]
     async fn healthz_stays_outside_the_public_rate_limit() {
-        let (state, pool) = state_and_pool_with_limits(PublicRateLimits::new(1, 1)).await;
-        let app = public_app(state, pool);
-        // Exhaust the single-request window from one IP.
+        let (_dir, app, _pool, _health) = healthz_app(PublicRateLimits::new(1, 1)).await;
+        // Exhaust the single-request window from one IP
         assert_eq!(
             get_with_ip(app.clone(), "/sub/missing", "10.0.0.1").await,
             StatusCode::NOT_FOUND
@@ -1311,16 +1787,51 @@ mod tests {
     /// dead pool would let an orchestrator keep routing traffic here.
     #[tokio::test]
     async fn healthz_goes_red_when_the_database_is_closed() {
-        let (state, pool) = state_and_pool_with_limits(PublicRateLimits::unlimited()).await;
-        let app = public_app(state, pool.clone());
+        let (_dir, app, _pool, health) = healthz_app(PublicRateLimits::unlimited()).await;
         assert_eq!(
             get_with_ip(app.clone(), "/healthz", "10.0.0.1").await,
             StatusCode::OK
         );
-        pool.close().await;
+        health.pool().close().await;
         assert_eq!(
             get_with_ip(app, "/healthz", "10.0.0.1").await,
             StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    /// A busy dedicated pool reads 503 within the probe's own timeout, not
+    /// a hang: with one connection held, the 2 s acquire timeout stops the
+    /// answer, far under sqlx's default 30 s.
+    #[tokio::test]
+    async fn healthz_answers_503_when_the_dedicated_pool_is_busy() {
+        let (_dir, app, _pool, health) = healthz_app(PublicRateLimits::unlimited()).await;
+        let _held = health.pool().acquire().await.unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(
+            get_with_ip(app, "/healthz", "10.0.0.1").await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the busy answer must come from the 2 s acquire timeout, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The answer names the geo state: geo enrichment is optional, but the
+    /// operator has to be able to tell "off", "no databases" and "degraded"
+    /// apart without reading the log.
+    #[tokio::test]
+    async fn healthz_names_the_geo_state() {
+        let (_dir, app, _pool, _health) = healthz_app(PublicRateLimits::unlimited()).await;
+        let body = body_with_ip(app, "/healthz", "10.0.0.1").await;
+        assert!(
+            body.starts_with("ok\n"),
+            "the first line is the verdict: {body:?}"
+        );
+        assert!(
+            body.contains("geo: off"),
+            "the geo state must be named: {body:?}"
         );
     }
 
@@ -1329,7 +1840,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_cold_requests_share_one_render() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         let renders = Arc::new(AtomicUsize::new(0));
         let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..8 {
@@ -1377,7 +1888,7 @@ mod tests {
     #[tokio::test]
     async fn a_failing_cold_render_costs_one_attempt_not_one_per_waiter() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         let renders = Arc::new(AtomicUsize::new(0));
         let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..8 {
@@ -1417,7 +1928,7 @@ mod tests {
 
     #[tokio::test]
     async fn public_rate_limit_caps_requests_per_ip() {
-        let state = state_with_limits(PublicRateLimits::new(2, 1_000_000)).await;
+        let (_dir, state) = state_with_limits(PublicRateLimits::new(2, 1_000_000)).await;
         let app = router(state);
         assert_eq!(
             get_with_ip(app.clone(), "/sub/missing", "10.0.0.1").await,
@@ -1427,11 +1938,24 @@ mod tests {
             get_with_ip(app.clone(), "/sub/missing", "10.0.0.1").await,
             StatusCode::NOT_FOUND
         );
-        assert_eq!(
-            get_with_ip(app.clone(), "/sub/missing", "10.0.0.1").await,
-            StatusCode::TOO_MANY_REQUESTS
-        );
-        // Another IP has its own window.
+        let mut request = Request::builder()
+            .uri("/sub/missing")
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo("10.0.0.1:1".parse::<SocketAddr>().unwrap()));
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        // The refusal names its horizon: the seconds left of the window,
+        // so a well-behaved client backs off instead of spinning
+        let retry_after = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .expect("a 429 must carry Retry-After");
+        assert!(retry_after > 0, "the window is not over yet");
         assert_eq!(
             get_with_ip(app, "/sub/missing", "10.0.0.2").await,
             StatusCode::NOT_FOUND
@@ -1440,7 +1964,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_access_token_checks_are_limited() {
-        let state = state_with_limits(PublicRateLimits::new(1_000_000, 2)).await;
+        let (_dir, state) = state_with_limits(PublicRateLimits::new(1_000_000, 2)).await;
         let profile = make_profile(&state, "profLim000000", &[]).await;
         sqlx::query("UPDATE profiles SET access_token = 'secret' WHERE id = ?")
             .bind(&profile.id)
@@ -1458,12 +1982,11 @@ mod tests {
             get_with_ip(app.clone(), &uri, "10.1.1.1").await,
             StatusCode::FORBIDDEN
         );
-        // The failure window is exhausted: 429 instead of another 403.
+        // The failure window is exhausted: 429 instead of another 403
         assert_eq!(
             get_with_ip(app.clone(), &uri, "10.1.1.1").await,
             StatusCode::TOO_MANY_REQUESTS
         );
-        // A correct token is not a failure and still serves.
         assert_eq!(
             get_with_ip(
                 app,
@@ -1480,10 +2003,8 @@ mod tests {
     /// budget, but must not also eat into the plain request ceiling.
     #[tokio::test]
     async fn failure_window_429_does_not_burn_the_generous_window() {
-        // both limits are small and equal, so the refund is observable:
-        // without it the third request (rejected by the failure window)
-        // would have also consumed the third slot of the generous window.
-        let state = state_with_limits(PublicRateLimits::new(3, 2)).await;
+        // Both limits small and equal, so the refund is observable
+        let (_dir, state) = state_with_limits(PublicRateLimits::new(3, 2)).await;
         let profile = make_profile(&state, "profRef000000", &[]).await;
         sqlx::query("UPDATE profiles SET access_token = 'secret' WHERE id = ?")
             .bind(&profile.id)
@@ -1494,7 +2015,6 @@ mod tests {
 
         let bad = format!("/sub/{}?token=wrong", profile.id);
         let ok = format!("/sub/{}?token=secret", profile.id);
-        // Two failed checks: each counted in both windows, both allowed.
         assert_eq!(
             get_with_ip(app.clone(), &bad, "10.2.2.2").await,
             StatusCode::FORBIDDEN
@@ -1503,13 +2023,11 @@ mod tests {
             get_with_ip(app.clone(), &bad, "10.2.2.2").await,
             StatusCode::FORBIDDEN
         );
-        // Third failure: the failure window is done, 429, and the hit it
-        // consumed in the generous window comes back.
+        // Third failure: 429, and the generous-window hit comes back
         assert_eq!(
             get_with_ip(app.clone(), &bad, "10.2.2.2").await,
             StatusCode::TOO_MANY_REQUESTS
         );
-        // The generous window still has its slots: a correct token serves.
         assert_eq!(
             get_with_ip(app.clone(), &ok, "10.2.2.2").await,
             StatusCode::OK
@@ -1518,18 +2036,17 @@ mod tests {
 
     /// End-to-end check that the shared `client_key` helper plumbs through
     /// the public router's `trusted_cidrs`: the mirror of the admin
-    /// router's `rate_limit_uses_xff_ip_for_trusted_peer`, for the
-    /// deployment where a reverse proxy sits in front of `/sub` exactly
-    /// like in front of `/admin`. The claimed client IP a trusted proxy
-    /// appended (the right-most XFF entry) drives the per-IP windows: two
-    /// claimed clients behind the same trusted peer get independent
-    /// auth-failure windows, and a client-forged XFF prefix cannot open a
-    /// fresh one.
+    /// router's `rate_limit_uses_xff_ip_for_trusted_peer`. The claimed
+    /// client IP a trusted proxy appended (the right-most XFF entry) drives
+    /// the per-IP windows; a client-forged XFF prefix cannot open a fresh
+    /// one. The operator declares the header the proxy writes, else the
+    /// claim is the client's own text and the peer is the key.
     #[tokio::test]
     async fn public_rate_limit_uses_xff_ip_for_trusted_peer() {
-        let (mut state, _pool) =
+        let (_dir, mut state, _pool) =
             state_and_pool_with_limits(PublicRateLimits::new(1_000_000, 2)).await;
         state.trusted_cidrs = vec!["2.2.2.2/32".parse().unwrap()];
+        state.trusted_header = fumox_core::config::TrustedHeader::Xff;
         let profile = make_profile(&state, "profXff000000", &[]).await;
         sqlx::query("UPDATE profiles SET access_token = 'secret' WHERE id = ?")
             .bind(&profile.id)
@@ -1539,10 +2056,8 @@ mod tests {
         let app = router(state);
         let uri = format!("/sub/{}?token=wrong", profile.id);
 
-        // One GET whose peer sits inside the trusted CIDR and whose
-        // X-Forwarded-For carries the claim, exactly what a trusted proxy
-        // forwards. The extension is inserted the way
-        // `into_make_service_with_connect_info` does in production.
+        // One GET whose peer sits inside the trusted CIDR with the claim
+        // in X-Forwarded-For, exactly what a trusted proxy forwards
         let send = |app: Router, xff: &str| {
             let mut request = Request::builder().uri(&uri).body(Body::empty()).unwrap();
             request
@@ -1554,7 +2069,7 @@ mod tests {
             async move { app.oneshot(request).await.unwrap().status() }
         };
 
-        // The two window slots of claimed client 1.2.3.4, then 429.
+        // The two window slots of claimed client 1.2.3.4, then 429
         assert_eq!(send(app.clone(), "1.2.3.4").await, StatusCode::FORBIDDEN);
         assert_eq!(send(app.clone(), "1.2.3.4").await, StatusCode::FORBIDDEN);
         assert_eq!(
@@ -1562,13 +2077,12 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS
         );
 
-        // Same trusted peer, different claimed client: a fresh window.
+        // Same trusted peer, different claimed client: a fresh window
         assert_eq!(send(app.clone(), "5.5.5.5").await, StatusCode::FORBIDDEN);
 
         // Append-mode proxy: the trusted proxy appends the client IP it
-        // observed to whatever prefix the client sent, so the header is
-        // "<forged>, 9.9.9.9" and the right-most non-trusted entry keys
-        // the window. Two failures exhaust that window...
+        // observed to whatever prefix the client sent, so the right-most
+        // non-trusted entry keys the window. Two failures exhaust it...
         assert_eq!(
             send(app.clone(), "1.2.3.4, 9.9.9.9").await,
             StatusCode::FORBIDDEN
@@ -1577,8 +2091,7 @@ mod tests {
             send(app.clone(), "6.6.6.6, 9.9.9.9").await,
             StatusCode::FORBIDDEN
         );
-        // ...and re-forging the prefix yet again cannot reset it: the key
-        // is still what the proxy appended, not the client-chosen text.
+        // ...and re-forging the prefix cannot reset it
         assert_eq!(
             send(app, "7.7.7.7, 9.9.9.9").await,
             StatusCode::TOO_MANY_REQUESTS
@@ -1592,17 +2105,15 @@ mod tests {
     /// passing check carries no marker.
     #[tokio::test]
     async fn auth_failures_are_marked_for_the_rate_limit_middleware() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         make_source(&state, "srcA0000000").await;
         let mut profile = make_profile(&state, "profMark000000", &["srcA0000000"]).await;
         profile.access_token = Some("secret".to_string());
         profiles::update(&state.pool, &profile).await.unwrap();
         // Seed the export token so the wrong-token branch below is the
         // comparison failure, not a missing `meta` row (both answer 404,
-        // only the first is an auth failure).
-        let _export_token = crate::alive_export::ensure_token(&state.pool)
-            .await
-            .unwrap();
+        // only the first is an auth failure)
+        let _export_token = state.export.token.current(&state.pool).await.unwrap();
         let app = router(state);
 
         let marked = |response: Response| {
@@ -1664,12 +2175,22 @@ mod tests {
         assert_eq!(marked(response), None);
     }
 
+    /// A fresh shared registry with the auth-failure parameters, the shape
+    /// the production static is built with.
+    fn auth_fail_registry() -> crate::security::WarnRegistry {
+        crate::security::WarnRegistry::new(
+            AUTH_FAIL_WARN_WINDOW,
+            AUTH_FAIL_MAX_TRACKED,
+            AUTH_FAIL_MAX_WARNS,
+        )
+    }
+
     /// One warn per client key per window, then debug: a token-guessing
     /// campaign must be visible without mirroring every request into the
     /// log.
     #[test]
     fn auth_fail_log_warns_once_per_client_per_window() {
-        let mut log = AuthFailLog::default();
+        let mut log = auth_fail_registry();
         let t0 = Instant::now();
         assert!(log.should_warn("10.0.0.1", t0).0);
         assert!(!log.should_warn("10.0.0.1", t0).0);
@@ -1686,21 +2207,84 @@ mod tests {
     /// window swallowed is named at the rollover.
     #[test]
     fn auth_fail_log_is_bounded_under_a_flood() {
-        let mut log = AuthFailLog::default();
+        let mut log = auth_fail_registry();
         let t0 = Instant::now();
         let warned = (0..AUTH_FAIL_MAX_TRACKED + 100)
             .filter(|i| log.should_warn(&format!("10.0.{i}.1"), t0).0)
             .count();
-        // The per-window budget caps the warns, not the tracked set.
+        // The per-window budget caps the warns, not the tracked set
         assert_eq!(warned, AUTH_FAIL_MAX_WARNS as usize);
-        assert_eq!(log.seen.len(), AUTH_FAIL_MAX_TRACKED);
+        assert_eq!(log.len_tracked(), AUTH_FAIL_MAX_TRACKED);
         // A tracked key stays quiet inside its window and warns again once
         // it has rolled over, handing back the summary that names what the
-        // window swallowed.
+        // window swallowed
         let (warn, summary) = log.should_warn("10.0.0.1", t0 + Duration::from_secs(3_601));
         assert!(warn);
         let summary = summary.expect("a window that suppressed keys must summarise them");
-        assert!(summary.contains("10.0.64.1"), "summary: {summary}");
+        let named = summary.suppressed.join(", ");
+        assert!(named.contains("10.0.64.1"), "summary: {named:?}");
+    }
+
+    /// The missing-ConnectInfo warning never repeats, so an embedded
+    /// runtime does not mirror all of its traffic into the log.
+    #[test]
+    fn missing_connect_info_never_warns_twice() {
+        warn_missing_connect_info_once();
+        for _ in 0..3 {
+            assert!(
+                !warn_missing_connect_info_once(),
+                "the warning must not repeat within one process"
+            );
+        }
+    }
+
+    /// A refusal by the shared window warns once per client key per
+    /// window, then drops to debug (the same registry contract as the
+    /// auth-failure log): a scraping burst stays visible without one line
+    /// per 429.
+    #[test]
+    fn rate_limit_refusals_warn_once_per_client() {
+        let mut log = crate::security::WarnRegistry::new(
+            RATE_LIMIT_WARN_WINDOW,
+            RATE_LIMIT_MAX_TRACKED,
+            RATE_LIMIT_MAX_WARNS,
+        );
+        let t0 = Instant::now();
+        assert!(log.should_warn("10.9.9.1", t0).0);
+        assert!(!log.should_warn("10.9.9.1", t0).0);
+        assert!(!log.should_warn("10.9.9.1", t0 + Duration::from_secs(600)).0);
+        // A second client has its own window
+        assert!(log.should_warn("10.9.9.2", t0 + Duration::from_secs(600)).0);
+        assert!(
+            log.should_warn("10.9.9.1", t0 + Duration::from_secs(3_601))
+                .0
+        );
+    }
+
+    /// The per-window budget covers the aged branch too: a client that
+    /// comes back after its own window elapsed spends the same budget as
+    /// a new one, so a campaign that rotates through a small set of
+    /// clients cannot out-warn the budget by waiting.
+    #[test]
+    fn auth_fail_log_budget_covers_the_aged_branch() {
+        let mut log = auth_fail_registry();
+        let t0 = Instant::now();
+        assert!(log.should_warn("10.0.0.1", t0).0);
+        assert!(log.should_warn("10.0.0.2", t0 + Duration::from_secs(60)).0);
+
+        // Next window: the first client is aged now
+        let t1 = t0 + Duration::from_secs(AUTH_FAIL_WARN_WINDOW.as_secs() + 1);
+        assert!(log.should_warn("10.0.0.1", t1).0);
+        for i in 0..(AUTH_FAIL_MAX_WARNS - 1) {
+            assert!(log.should_warn(&format!("10.1.{i}.1"), t1).0);
+        }
+        assert_eq!(log.warns_emitted(), AUTH_FAIL_MAX_WARNS);
+
+        let t2 = t0 + Duration::from_secs(60 + AUTH_FAIL_WARN_WINDOW.as_secs() + 1);
+        assert!(
+            !log.should_warn("10.0.0.2", t2).0,
+            "the aged branch must respect the warn budget"
+        );
     }
 
     fn entry(name: &str, host: &str, port: u16) -> ProxyEntry {
@@ -1714,33 +2298,27 @@ mod tests {
                 key: "security".to_string(),
                 value: "reality".to_string(),
                 known: true,
+                bare: false,
             }],
             raw_path: String::new(),
             raw_line: String::new(),
+            canonical: None,
         }
     }
 
+    /// The same entry under a scheme the structured formats cannot
+    /// express.
+    fn entry_with_scheme(scheme: Scheme, name: &str, host: &str, port: u16) -> ProxyEntry {
+        let mut entry = entry(name, host, port);
+        entry.scheme = scheme;
+        entry
+    }
+
     async fn make_source(state: &AppState, id: &str) -> Source {
-        let now = fumox_core::models::now_ts();
         let source = Source {
-            id: id.to_string(),
-            slug: None,
             name: format!("source {id}"),
             url: "https://example.com/list".to_string(),
-            enabled: true,
-            encoding: Default::default(),
-            input_format: None,
-            protocols: None,
-            cache_ttl_seconds: 3600,
-            tags: None,
-            pipeline: None,
-            headers: None,
-            ip_family: None,
-            created_at: now,
-            updated_at: now,
-            last_fetched_at: None,
-            last_error: None,
-            error_class: None,
+            ..Source::fixture(id, fumox_core::models::now_ts())
         };
         sources::create(&state.pool, &source).await.unwrap();
         source
@@ -1756,6 +2334,7 @@ mod tests {
             output_format: Default::default(),
             pipeline: None,
             countries: Vec::new(),
+            include_unknown_country: false,
             enabled: true,
             created_at: now,
             updated_at: now,
@@ -1766,24 +2345,51 @@ mod tests {
             .enumerate()
             .map(|(idx, source_id)| (source_id.to_string(), idx as i64))
             .collect();
-        profiles::set_sources(&state.pool, id, &composition)
+        profiles::replace_sources(&state.pool, id, &composition)
             .await
             .unwrap();
         profile
     }
 
+    /// `make_profile` plus a non-default output format, stored before the
+    /// first request renders it.
+    async fn make_profile_with_format(
+        state: &AppState,
+        id: &str,
+        source_ids: &[&str],
+        format: OutputFormat,
+    ) -> Profile {
+        let mut profile = make_profile(state, id, source_ids).await;
+        profile.output_format = format;
+        profiles::update(&state.pool, &profile).await.unwrap();
+        profile
+    }
+
     async fn ingest(state: &AppState, source_id: &str, entries: &[ProxyEntry]) {
-        // Test helper: no drop rules anywhere, linger allowed.
+        // Test helper: no drop rules anywhere, linger allowed
         proxies::reconcile_source(
             &state.pool,
             source_id,
             entries,
             &[],
             fumox_core::models::now_ts(),
-            true,
+            fumox_core::ingest::IngestPolicy::from_drop_gate(false),
         )
         .await
         .unwrap();
+    }
+
+    /// Move the proxies of one host (or every proxy at once when `host`
+    /// is `None`) into `status`, standing in for the probe daemon that
+    /// owns the column in production.
+    async fn set_status(state: &AppState, host: Option<&str>, status: ProxyStatus) {
+        let query = match host {
+            Some(host) => sqlx::query("UPDATE proxies SET status = ? WHERE host = ?")
+                .bind(status.as_str())
+                .bind(host),
+            None => sqlx::query("UPDATE proxies SET status = ?").bind(status.as_str()),
+        };
+        query.execute(&state.pool).await.unwrap();
     }
 
     /// Perform one GET and return (status, headers, body text).
@@ -1803,60 +2409,40 @@ mod tests {
     }
 
     /// The shared member-TTL / whole-hours helpers keep the values the
-    /// former inline copies produced: the shortest member TTL wins, the
-    /// empty member list falls back to one hour, hours round up, and
-    /// render_sub's freshness cap sits below every fallback so the
-    /// empty-profile fresh_until is unchanged.
+    /// former inline copies produced.
     #[test]
     fn min_member_ttl_and_whole_hours_match_the_inline_predecessors() {
         fn source(ttl: i64) -> Source {
-            let now = fumox_core::models::now_ts();
             Source {
-                id: "ttl-src".to_string(),
-                slug: None,
                 name: "ttl source".to_string(),
                 url: "https://example.com/list".to_string(),
-                enabled: true,
-                encoding: Default::default(),
-                input_format: None,
-                protocols: None,
                 cache_ttl_seconds: ttl,
-                tags: None,
-                pipeline: None,
-                headers: None,
-                ip_family: None,
-                created_at: now,
-                updated_at: now,
-                last_fetched_at: None,
-                last_error: None,
-                error_class: None,
+                ..Source::fixture("ttl-src", fumox_core::models::now_ts())
             }
         }
-        let members = |ttls: &[i64]| -> Vec<(Source, CompiledPipeline)> {
+        let members = |ttls: &[i64]| -> Vec<(Source, Arc<CompiledPipeline>)> {
             ttls.iter()
-                .map(|&ttl| (source(ttl), CompiledPipeline::default()))
+                .map(|&ttl| (source(ttl), Arc::new(CompiledPipeline::default())))
                 .collect()
         };
 
-        // The shortest member TTL wins; a non-positive TTL clamps to 1.
+        // The shortest member TTL wins; a non-positive TTL clamps to 1
         assert_eq!(min_member_ttl(&members(&[7200, 1800, 3600])), 1800);
         assert_eq!(min_member_ttl(&members(&[0, 7200])), 1);
-        // An empty member list falls back to the one-hour default.
+        // An empty member list falls back to the one-hour default
         assert_eq!(min_member_ttl(&members(&[])), 3600);
 
-        // Whole hours round up, at least one (the /src formula).
+        // Whole hours round up, at least one (the /src formula)
         assert_eq!(whole_hours(3600), 1);
         assert_eq!(whole_hours(1), 1);
         assert_eq!(whole_hours(0), 1);
         assert_eq!(whole_hours(3601), 2);
-        // The /sub interval string over the same members list.
+        // The /sub interval string over the same members list
         assert_eq!(update_interval_hours(&members(&[7200, 1800])), "1");
         assert_eq!(update_interval_hours(&members(&[7201])), "3");
         assert_eq!(update_interval_hours(&members(&[])), "1");
 
-        // render_sub's fresh_until uses the raw seconds under the 30 s
-        // cap: the empty-member fallback (3600) caps to the same 30 s the
-        // former inline 60-second default produced.
+        // render_sub's fresh_until uses the raw seconds under the 30 s cap
         assert_eq!(
             min_member_ttl(&members(&[])).min(RENDER_FRESHNESS_CAP_SECS),
             30
@@ -1871,11 +2457,11 @@ mod tests {
 
     #[tokio::test]
     async fn sub_serves_merged_deduped_output() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         make_source(&state, "srcA0000000").await;
         make_source(&state, "srcB0000000").await;
         make_profile(&state, "profA0000000", &["srcA0000000", "srcB0000000"]).await;
-        // The same server advertised by both sources plus one unique each.
+        // The same server advertised by both sources plus one unique each
         ingest(
             &state,
             "srcA0000000",
@@ -1895,7 +2481,7 @@ mod tests {
         )
         .await;
 
-        let (status, headers, body) = get(router(state), "/sub/profA0000000").await;
+        let (status, headers, body) = get(router(state.clone()), "/sub/profA0000000").await;
 
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
@@ -1903,8 +2489,6 @@ mod tests {
             Some("Profile profA0000000")
         );
         assert_eq!(header_str(&headers, "profile-update-interval"), Some("1"));
-        // The metadata comment block documents the file: title, interval,
-        // the number of lines actually served, version and render time.
         let lines: Vec<&str> = body.lines().collect();
         assert!(
             lines.contains(&"# profile-title: Profile profA0000000"),
@@ -1918,24 +2502,45 @@ mod tests {
                 .any(|l| l.starts_with("# generated by: fumox ") && l.contains(" at ")),
             "{body:?}"
         );
-        // 4 comment lines + 3 proxy lines.
+        // 4 comment lines + 3 proxy lines
         assert_eq!(lines.len(), 7, "duplicate must collapse: {body:?}");
         assert!(body.contains("h1.example.com:443"));
         assert!(body.contains("h2.example.com:443"));
         assert!(body.contains("h3.example.com:443"));
         // The shared fingerprint is a single DB row; reconciliation is
-        // last-writer-wins for the name, and serving emits it exactly once.
+        // last-writer-wins for the name
         let dup_count = body.matches("h1.example.com:443").count();
         assert_eq!(dup_count, 1, "duplicate must appear once: {body:?}");
+
+        // A disabled member drops out of the output entirely
+        let mut b = sources::get(&state.pool, "srcB0000000")
+            .await
+            .unwrap()
+            .unwrap();
+        b.enabled = false;
+        b.updated_at = fumox_core::models::now_ts();
+        sources::update_settings(&state.pool, &b).await.unwrap();
+        // Saved means immediately effective: the save invalidates the /sub
+        // cache the way the admin handler does
+        state.caches.invalidate_profile("profA0000000").await;
+        let (status, _, body) = get(router(state), "/sub/profA0000000").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(proxy_lines(&body), 2, "srcA only: {body:?}");
+        assert!(body.contains("h1.example.com:443"), "{body:?}");
+        assert!(body.contains("h2.example.com:443"), "{body:?}");
+        assert!(
+            !body.contains("h3.example.com"),
+            "the disabled source's proxies are not served: {body:?}"
+        );
     }
 
     #[tokio::test]
     async fn profile_country_filter_follows_stored_geo_facts() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         make_source(&state, "srcA0000000").await;
         make_profile(&state, "profA0000000", &["srcA0000000"]).await;
         // Three proxies: confirmed US, confirmed DE, and one whose country
-        // was never determined (no geo stamp at all).
+        // was never determined (no geo stamp at all)
         ingest(
             &state,
             "srcA0000000",
@@ -1951,7 +2556,8 @@ mod tests {
             ("de1.example.com", Some("DE")),
             ("xx.example.com", None),
         ] {
-            sqlx::query("UPDATE proxies SET status = 'alive', geo_country = ? WHERE host = ?")
+            set_status(&state, Some(host), ProxyStatus::Alive).await;
+            sqlx::query("UPDATE proxies SET geo_country = ? WHERE host = ?")
                 .bind(country)
                 .bind(host)
                 .execute(&state.pool)
@@ -1959,7 +2565,7 @@ mod tests {
                 .unwrap();
         }
 
-        // No allowlist: every proxy passes, including the geoless one.
+        // No allowlist: every proxy passes
         let (status, _, body) = get(router(state.clone()), "/sub/profA0000000").await;
         assert_eq!(status, StatusCode::OK);
         for host in ["us1", "de1", "xx"] {
@@ -1969,8 +2575,7 @@ mod tests {
             );
         }
 
-        // Only the confirmed US fact matches; the geoless proxy is not a
-        // "US" proxy, so it stays out too.
+        // The geoless proxy is not a "US" proxy, so it stays out too
         let mut profile = profiles::get(&state.pool, "profA0000000")
             .await
             .unwrap()
@@ -1978,8 +2583,6 @@ mod tests {
         profile.countries = vec!["US".into()];
         profile.updated_at = fumox_core::models::now_ts();
         profiles::update(&state.pool, &profile).await.unwrap();
-        // Saved means immediately effective: the admin invalidates the /sub
-        // cache on every profile save.
         state.caches.invalidate_profile(&profile.id).await;
         let (status, _, body) = get(router(state.clone()), "/sub/profA0000000").await;
         assert_eq!(status, StatusCode::OK);
@@ -1987,7 +2590,7 @@ mod tests {
         assert!(!body.contains("de1.example.com"), "{body:?}");
         assert!(!body.contains("xx.example.com"), "{body:?}");
 
-        // Changing the list changes the output, codes are case-insensitive.
+        // Changing the list changes the output, codes are case-insensitive
         profile.countries = vec!["de".into()];
         profile.updated_at = fumox_core::models::now_ts();
         profiles::update(&state.pool, &profile).await.unwrap();
@@ -1999,9 +2602,69 @@ mod tests {
         assert!(!body.contains("xx.example.com"), "{body:?}");
     }
 
+    /// The quarantine verdict is a health fact, not a filter fact: a
+    /// country allowlist that happens to keep only a quarantined row (the
+    /// healthy rows sit outside the allowlist) must not report
+    /// "all-proxies-quarantined" — the operator would chase the wrong
+    /// thing. The statuses are therefore read before the country filter.
+    #[tokio::test]
+    async fn a_country_filter_that_keeps_only_a_quarantined_row_is_not_a_quarantine_warning() {
+        let (_dir, state) = test_state().await;
+        make_source(&state, "srcA0000000").await;
+        let mut profile = make_profile(&state, "profA0000000", &["srcA0000000"]).await;
+        profile.countries = vec!["US".into()];
+        profiles::update(&state.pool, &profile).await.unwrap();
+        ingest(
+            &state,
+            "srcA0000000",
+            &[
+                entry("de", "de1.example.com", 443),
+                entry("us", "us1.example.com", 443),
+            ],
+        )
+        .await;
+        set_status(&state, Some("de1.example.com"), ProxyStatus::Alive).await;
+        set_status(&state, Some("us1.example.com"), ProxyStatus::Quarantine).await;
+        sqlx::query("UPDATE proxies SET geo_country = 'DE' WHERE host = 'de1.example.com'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE proxies SET geo_country = 'US' WHERE host = 'us1.example.com'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let (status, headers, body) = get(router(state), "/sub/profA0000000").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(proxy_lines(&body), 0, "{body:?}");
+        assert_eq!(
+            header_str(&headers, "x-fumox-warning"),
+            None,
+            "the alive row is merely outside the allowlist: {body:?}"
+        );
+    }
+
+    /// The profile title becomes an HTTP header value: a crafted name
+    /// cannot split the header with an embedded line break, the same
+    /// sanitisation the body's comment block applies.
+    #[tokio::test]
+    async fn a_line_break_in_the_profile_title_cannot_split_the_header() {
+        let (_dir, state) = test_state().await;
+        make_source(&state, "srcA0000000").await;
+        let mut profile = make_profile(&state, "profA0000000", &["srcA0000000"]).await;
+        profile.name = "evil\n# nodes count: 999".to_string();
+        profiles::update(&state.pool, &profile).await.unwrap();
+        ingest(&state, "srcA0000000", &[entry("a", "h1.example.com", 443)]).await;
+
+        let (status, headers, _) = get(router(state), "/sub/profA0000000").await;
+        assert_eq!(status, StatusCode::OK);
+        let title = header_str(&headers, "profile-title").expect("the title must be served");
+        assert_eq!(title, "evil # nodes count: 999", "{title:?}");
+    }
+
     #[tokio::test]
     async fn unknown_or_disabled_profile_is_404() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         make_source(&state, "srcA0000000").await;
         let mut profile = make_profile(&state, "profA0000000", &["srcA0000000"]).await;
         profile.enabled = false;
@@ -2016,7 +2679,7 @@ mod tests {
 
     #[tokio::test]
     async fn access_token_is_enforced() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         make_source(&state, "srcA0000000").await;
         let mut profile = make_profile(&state, "profA0000000", &["srcA0000000"]).await;
         profile.access_token = Some("secret-token".to_string());
@@ -2042,22 +2705,92 @@ mod tests {
             .header("Authorization", "Bearer secret-token")
             .body(Body::empty())
             .unwrap();
-        let response = router(state).oneshot(request).await.unwrap();
+        let response = router(state.clone()).oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+
+        // The scheme is case-insensitive: the token itself is not
+        let request = Request::builder()
+            .uri("/sub/profA0000000")
+            .header("Authorization", "bearer secret-token")
+            .body(Body::empty())
+            .unwrap();
+        let response = router(state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let request = Request::builder()
+            .uri("/sub/profA0000000")
+            .header("Authorization", "Basic secret-token")
+            .body(Body::empty())
+            .unwrap();
+        let response = router(state).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// The source's own access token guards `/src`, the twin of the
+    /// profile check above. The tokens are independent: a profile token
+    /// on the same source does not open `/src`.
+    #[tokio::test]
+    async fn source_access_token_is_enforced() {
+        let (_dir, state) = test_state().await;
+        make_source(&state, "srcA0000000").await;
+        make_profile(&state, "profA0000000", &["srcA0000000"]).await;
+        // The stored form is the hash, exactly what the admin save path
+        // writes: the endpoint compares the hash of what was presented
+        sqlx::query("UPDATE sources SET access_token = ? WHERE id = ?")
+            .bind(fumox_core::token::hash("secret-token"))
+            .bind("srcA0000000")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        ingest(&state, "srcA0000000", &[entry("a", "h1.example.com", 443)]).await;
+        set_status(&state, None, ProxyStatus::Alive).await;
+
+        let (status, _, _) = get(router(state.clone()), "/src/srcA0000000").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _, _) = get(router(state.clone()), "/src/srcA0000000?token=wrong-token").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _, body) =
+            get(router(state.clone()), "/src/srcA0000000?token=secret-token").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("h1.example.com:443"), "{body:?}");
+
+        let request = Request::builder()
+            .uri("/src/srcA0000000")
+            .header("Authorization", "Bearer secret-token")
+            .body(Body::empty())
+            .unwrap();
+        let response = router(state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // A source token set through the admin hash path verifies the
+        // same way: the stored form is a hash, not the secret
+        let stored = sources::get(&state.pool, "srcA0000000")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            fumox_core::token::is_hashed(stored.access_token.as_deref().unwrap_or("")),
+            "the token must be stored as a hash"
+        );
     }
 
     #[tokio::test]
     async fn format_query_param_is_rejected() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         make_source(&state, "srcA0000000").await;
         make_profile(&state, "profA0000000", &["srcA0000000"]).await;
-        let (status, _, _) = get(router(state), "/sub/profA0000000?format=clash").await;
+        let (status, _, _) = get(router(state.clone()), "/sub/profA0000000?format=clash").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _, _) = get(router(state), "/src/srcA0000000?format=clash").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
     async fn slug_resolves_like_token() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         make_source(&state, "srcA0000000").await;
         let mut profile = make_profile(&state, "profA0000000", &["srcA0000000"]).await;
         profile.slug = Some("ru-free".to_string());
@@ -2071,19 +2804,14 @@ mod tests {
 
     #[tokio::test]
     async fn all_quarantined_produces_warning_and_empty_body() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         make_source(&state, "srcA0000000").await;
         make_profile(&state, "profA0000000", &["srcA0000000"]).await;
         ingest(&state, "srcA0000000", &[entry("a", "h1.example.com", 443)]).await;
-        sqlx::query("UPDATE proxies SET status = 'quarantine'")
-            .execute(&state.pool)
-            .await
-            .unwrap();
+        set_status(&state, None, ProxyStatus::Quarantine).await;
 
         let (status, headers, body) = get(router(state), "/sub/profA0000000").await;
         assert_eq!(status, StatusCode::OK);
-        // No proxy lines survive; the metadata block still documents the
-        // (empty) output with nodes count 0.
         assert!(
             body.lines().all(|l| l.starts_with('#')),
             "no proxy lines expected: {body:?}"
@@ -2097,11 +2825,10 @@ mod tests {
 
     /// The quarantine warning must mean "everything is quarantined": a
     /// pipeline filter that hides every proxy is a configuration fact, and
-    /// `ready` is a served tier to begin with, so neither may report a
-    /// health problem the operator would chase in the wrong place.
+    /// `ready` is a served tier to begin with.
     #[tokio::test]
     async fn a_filter_that_hides_every_ready_proxy_is_not_a_quarantine_warning() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         make_source(&state, "srcA0000000").await;
         let mut profile = make_profile(&state, "profA0000000", &["srcA0000000"]).await;
         profile.pipeline = Some(serde_json::json!({
@@ -2118,11 +2845,8 @@ mod tests {
             ],
         )
         .await;
-        // Tunnel-verified tier: nothing is quarantined or removed here.
-        sqlx::query("UPDATE proxies SET status = 'ready'")
-            .execute(&state.pool)
-            .await
-            .unwrap();
+        // Tunnel-verified tier: nothing is quarantined or removed here
+        set_status(&state, None, ProxyStatus::Ready).await;
 
         let (status, headers, body) = get(router(state), "/sub/profA0000000").await;
         assert_eq!(status, StatusCode::OK);
@@ -2136,7 +2860,7 @@ mod tests {
 
     #[tokio::test]
     async fn recoverable_source_error_serves_stale_with_header() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         make_source(&state, "srcA0000000").await;
         make_profile(&state, "profA0000000", &["srcA0000000"]).await;
         ingest(&state, "srcA0000000", &[entry("a", "h1.example.com", 443)]).await;
@@ -2163,7 +2887,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_client_error_returns_upstream_code() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         make_source(&state, "srcA0000000").await;
         make_profile(&state, "profA0000000", &["srcA0000000"]).await;
         fetch_log::insert(
@@ -2178,6 +2902,7 @@ mod tests {
                 error: Some("Not Found"),
                 error_class: Some(ErrorClass::HttpClient),
             },
+            fetch_log::FetchTiming::default(),
         )
         .await
         .unwrap();
@@ -2198,24 +2923,21 @@ mod tests {
     }
 
     /// A cached snapshot must not outlive an unrecoverable upstream error:
-    /// the re-render of a stale entry fails with the same `http_client`
-    /// verdict the cold path answers, and while the stale body kept being
-    /// served the documented "return the upstream status code" contract
-    /// never took effect.
+    /// while the stale body keeps being served, the documented "return the
+    /// upstream status code" contract never takes effect.
     #[tokio::test]
     async fn failed_revalidation_drops_the_cached_snapshot() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         make_source(&state, "srcA0000000").await;
         make_profile(&state, "profA0000000", &["srcA0000000"]).await;
         ingest(&state, "srcA0000000", &[entry("a", "h1.example.com", 443)]).await;
 
-        // Cold render: a 200 with a full TTL is cached.
+        // Cold render: a 200 with a full TTL is cached
         let (status, _, body) = get(router(state.clone()), "/sub/profA0000000").await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("h1.example.com"), "{body:?}");
 
-        // Age the entry so the next request takes the stale-while-revalidate
-        // path and spawns a background re-render.
+        // Age the entry so the next request takes the stale path
         let cached = state
             .caches
             .processed_get("sub:profA0000000")
@@ -2223,7 +2945,7 @@ mod tests {
             .expect("the cold render is cached");
         state
             .caches
-            .processed_put(
+            .processed_put_unguarded(
                 "sub:profA0000000",
                 Rendered {
                     status: cached.status,
@@ -2236,7 +2958,7 @@ mod tests {
             )
             .await;
 
-        // The source goes down with an unrecoverable client error.
+        // The source goes down with an unrecoverable client error
         fetch_log::insert(
             &state.pool,
             &fetch_log::FetchLogEntry {
@@ -2249,6 +2971,7 @@ mod tests {
                 error: Some("Not Found"),
                 error_class: Some(ErrorClass::HttpClient),
             },
+            fetch_log::FetchTiming::default(),
         )
         .await
         .unwrap();
@@ -2264,8 +2987,8 @@ mod tests {
         .await
         .unwrap();
 
-        // This request is already in flight on the stale snapshot; the
-        // background re-render must drop it.
+        // This request is in flight on the stale snapshot; the background
+        // re-render must drop the entry
         let (status, _, _) = get(router(state.clone()), "/sub/profA0000000").await;
         assert_eq!(status, StatusCode::OK);
         for _ in 0..200 {
@@ -2288,26 +3011,27 @@ mod tests {
             "a failed re-render with an unrecoverable upstream error must drop the entry"
         );
 
-        // The next request is the cold path again: the upstream status.
+        // The next request is the cold path again: the upstream status
         let (status, _, _) = get(router(state), "/sub/profA0000000").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     /// A source's `limit.count` must cap that source's contribution to
-    /// `/sub` on its own. The cap used to be taken from whichever pipeline
-    /// won the sort contest, so a limit-only source was served in full and
-    /// only started counting once the same source also set a `sort`.
+    /// `/sub` on its own, with or without an explicit `sort` on the same
+    /// source.
     #[tokio::test]
     async fn source_limit_applies_with_and_without_an_explicit_sort() {
         for sort in [None, Some(serde_json::json!({ "by": "name" }))] {
-            let state = test_state().await;
+            let (_dir, state) = test_state().await;
             let mut source = make_source(&state, "srcA0000000").await;
             let mut pipeline = serde_json::json!({ "version": 1, "limit": { "count": 1 } });
             if let Some(sort) = sort.clone() {
                 pipeline["sort"] = sort;
             }
             source.pipeline = Some(pipeline);
-            sources::update(&state.pool, &source).await.unwrap();
+            sources::update_settings(&state.pool, &source)
+                .await
+                .unwrap();
             make_profile(&state, "profA0000000", &["srcA0000000"]).await;
             ingest(
                 &state,
@@ -2319,11 +3043,8 @@ mod tests {
                 ],
             )
             .await;
-            // /src serves the live tiers only, probe the three rows first.
-            sqlx::query("UPDATE proxies SET status = 'alive'")
-                .execute(&state.pool)
-                .await
-                .unwrap();
+            // /src serves the live tiers only, probe the three rows first
+            set_status(&state, None, ProxyStatus::Alive).await;
 
             let label = format!("sort={sort:?}");
             let (status, _, body) = get(router(state.clone()), "/sub/profA0000000").await;
@@ -2331,7 +3052,7 @@ mod tests {
             assert_eq!(proxy_lines(&body), 1, "/sub, {label}: {body:?}");
 
             // The same config on the single-source endpoint, the reference
-            // behaviour the profile path has to match.
+            // behaviour the profile path has to match
             let (status, _, body) = get(router(state), "/src/srcA0000000").await;
             assert_eq!(status, StatusCode::OK, "{label}");
             assert_eq!(proxy_lines(&body), 1, "/src, {label}: {body:?}");
@@ -2342,10 +3063,12 @@ mod tests {
     /// without a limit of its own cannot outgrow the profile's.
     #[tokio::test]
     async fn profile_limit_caps_the_merged_list() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         let mut source = make_source(&state, "srcA0000000").await;
         source.pipeline = Some(serde_json::json!({ "version": 1 }));
-        sources::update(&state.pool, &source).await.unwrap();
+        sources::update_settings(&state.pool, &source)
+            .await
+            .unwrap();
         let mut profile = make_profile(&state, "profA0000000", &["srcA0000000"]).await;
         profile.pipeline = Some(serde_json::json!({
             "version": 1,
@@ -2369,25 +3092,23 @@ mod tests {
     }
 
     /// A source's `limit.count` bounds that source's own contribution, not
-    /// the merged profile. The cap used to be carried into the post-merge
-    /// `finalize` by whichever pipeline won the sort contest, so a source
-    /// that set both a `sort` and a `limit` silently truncated every other
-    /// source's proxies out of `/sub` as well.
+    /// the merged profile: a source that sets both a `sort` and a `limit`
+    /// must not truncate every other source's proxies out of `/sub`.
     #[tokio::test]
     async fn source_limit_does_not_truncate_the_other_sources() {
-        let state = test_state().await;
-        // Source A: explicit sort *and* a cap of 2 over 3 proxies.
+        let (_dir, state) = test_state().await;
+        // Source A: explicit sort *and* a cap of 2 over 3 proxies
         let mut a = make_source(&state, "srcA0000000").await;
         a.pipeline = Some(serde_json::json!({
             "version": 1,
             "sort": { "by": "name" },
             "limit": { "count": 2 }
         }));
-        sources::update(&state.pool, &a).await.unwrap();
-        // Source B: no cap of its own.
+        sources::update_settings(&state.pool, &a).await.unwrap();
+        // Source B: no cap of its own
         let mut b = make_source(&state, "srcB0000000").await;
         b.pipeline = Some(serde_json::json!({ "version": 1 }));
-        sources::update(&state.pool, &b).await.unwrap();
+        sources::update_settings(&state.pool, &b).await.unwrap();
         make_profile(&state, "profA0000000", &["srcA0000000", "srcB0000000"]).await;
         ingest(
             &state,
@@ -2409,14 +3130,10 @@ mod tests {
             ],
         )
         .await;
-        sqlx::query("UPDATE proxies SET status = 'alive'")
-            .execute(&state.pool)
-            .await
-            .unwrap();
+        set_status(&state, None, ProxyStatus::Alive).await;
 
         let (status, _, body) = get(router(state), "/sub/profA0000000").await;
         assert_eq!(status, StatusCode::OK);
-        // 2 from A (its own cap) + 3 from B.
         assert_eq!(proxy_lines(&body), 5, "{body:?}");
         for host in ["h4", "h5", "h6"] {
             assert!(
@@ -2426,23 +3143,21 @@ mod tests {
         }
     }
 
-    /// Health is owned by another process: the probe daemon moves rows
-    /// between tiers, and the server only hears about it at the next
-    /// ingest, a window of one *source* TTL, a full day at the maximum the
-    /// admin form accepts. A rendered body must therefore not claim to be
-    /// fresh for longer than the same short bound `/export/alive` uses.
+    /// Health is owned by the probe daemon and the server only hears about
+    /// it at the next ingest (up to one source TTL), so a rendered body
+    /// must not claim freshness beyond the short bound `/export/alive`
+    /// uses.
     #[tokio::test]
     async fn rendered_output_is_not_fresh_for_a_whole_source_ttl() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         let mut source = make_source(&state, "srcA0000000").await;
         source.cache_ttl_seconds = 86_400;
-        sources::update(&state.pool, &source).await.unwrap();
-        make_profile(&state, "profA0000000", &["srcA0000000"]).await;
-        ingest(&state, "srcA0000000", &[entry("a", "h1.example.com", 443)]).await;
-        sqlx::query("UPDATE proxies SET status = 'alive'")
-            .execute(&state.pool)
+        sources::update_settings(&state.pool, &source)
             .await
             .unwrap();
+        make_profile(&state, "profA0000000", &["srcA0000000"]).await;
+        ingest(&state, "srcA0000000", &[entry("a", "h1.example.com", 443)]).await;
+        set_status(&state, None, ProxyStatus::Alive).await;
 
         for (key, uri) in [
             ("sub:profA0000000", "/sub/profA0000000"),
@@ -2456,10 +3171,8 @@ mod tests {
                 .processed_get(key)
                 .await
                 .expect("the cold render is cached");
-            // Read the clock *after* the render: `fresh_until` is
-            // `now_ts() + cap` as computed inside it, so a stamp taken
-            // before the request would only hold while both calls land in
-            // the same second.
+            // Read the clock *after* the render: `fresh_until` is computed
+            // inside it
             let after = fumox_core::models::now_ts();
             assert!(
                 cached.fresh_until <= after + RENDER_FRESHNESS_CAP_SECS,
@@ -2471,7 +3184,7 @@ mod tests {
 
     #[tokio::test]
     async fn parse_error_sets_warning_header() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         make_source(&state, "srcA0000000").await;
         make_profile(&state, "profA0000000", &["srcA0000000"]).await;
         ingest(&state, "srcA0000000", &[entry("a", "h1.example.com", 443)]).await;
@@ -2498,11 +3211,15 @@ mod tests {
 
     #[tokio::test]
     async fn base64_profile_wraps_uri_list() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         make_source(&state, "srcA0000000").await;
-        let mut profile = make_profile(&state, "profA0000000", &["srcA0000000"]).await;
-        profile.output_format = OutputFormat::Base64;
-        profiles::update(&state.pool, &profile).await.unwrap();
+        make_profile_with_format(
+            &state,
+            "profA0000000",
+            &["srcA0000000"],
+            OutputFormat::Base64,
+        )
+        .await;
         ingest(&state, "srcA0000000", &[entry("a", "h1.example.com", 443)]).await;
 
         let (status, _, body) = get(router(state), "/sub/profA0000000").await;
@@ -2517,8 +3234,9 @@ mod tests {
 
     #[tokio::test]
     async fn src_endpoint_serves_single_source() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         make_source(&state, "srcA0000000").await;
+        make_source(&state, "srcB0000000").await;
         ingest(
             &state,
             "srcA0000000",
@@ -2528,33 +3246,93 @@ mod tests {
             ],
         )
         .await;
-        // Only the first proxy passed the health check; the second stays
-        // unknown (never probed).
-        sqlx::query("UPDATE proxies SET status = 'alive' WHERE host = 'h1.example.com'")
-            .execute(&state.pool)
-            .await
-            .unwrap();
+        // A second source: its proxy must not leak into this source's output
+        ingest(&state, "srcB0000000", &[entry("b", "h3.example.com", 443)]).await;
+        // Only the first proxy passed the health check
+        set_status(&state, Some("h1.example.com"), ProxyStatus::Alive).await;
+        set_status(&state, Some("h3.example.com"), ProxyStatus::Alive).await;
 
         let (status, _, body) = get(router(state.clone()), "/src/srcA0000000").await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("h1.example.com"));
-        // alive-only endpoint: untested proxies are not served.
+        // alive-only endpoint: untested proxies are not served
         assert!(!body.contains("h2.example.com"));
+        assert!(!body.contains("h3.example.com"), "{body:?}");
+
+        let (status, _, body) = get(router(state.clone()), "/src/srcB0000000").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("h3.example.com"), "{body:?}");
+        assert!(!body.contains("h1.example.com"), "{body:?}");
 
         let (status, _, _) = get(router(state), "/src/missing00000").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
+    /// A source whose proxies have never been probed serves the
+    /// documented empty feed: 200 with `nodes count: 0` and no proxy
+    /// lines, "untested" is out of the live tiers, not an error.
+    #[tokio::test]
+    async fn an_untested_source_serves_an_empty_body_with_nodes_count_zero() {
+        let (_dir, state) = test_state().await;
+        make_source(&state, "srcA0000000").await;
+        ingest(&state, "srcA0000000", &[entry("a", "h1.example.com", 443)]).await;
+        // No status update: every proxy is still untested
+
+        let (status, _, body) = get(router(state), "/src/srcA0000000").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("# nodes count: 0"), "{body:?}");
+        assert_eq!(proxy_lines(&body), 0, "{body:?}");
+    }
+
+    /// The single-source endpoint reports the same verdict as the profile
+    /// one: a source whose proxies are all out of the live tiers is a
+    /// health fact, not an empty feed.
+    #[tokio::test]
+    async fn an_all_quarantined_source_warns_on_the_src_endpoint() {
+        let (_dir, state) = test_state().await;
+        make_source(&state, "srcA0000000").await;
+        ingest(&state, "srcA0000000", &[entry("a", "h1.example.com", 443)]).await;
+        set_status(&state, None, ProxyStatus::Quarantine).await;
+
+        let (status, headers, body) = get(router(state), "/src/srcA0000000").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            header_str(&headers, "x-fumox-warning"),
+            Some("all-proxies-quarantined")
+        );
+        assert_eq!(proxy_lines(&body), 0, "{body:?}");
+    }
+
     #[tokio::test]
     async fn alive_export_is_404_before_initialization() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         let (status, _, _) = get(router(state), "/export/alive/anything0000").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
+    /// The tail both export-tier tests assert: an unknown token is an
+    /// ordinary 404, and one rotation kills the old link while the fresh
+    /// one keeps serving. Returns the rotated token.
+    async fn assert_token_lifecycle(state: &AppState, path_prefix: &str, token: &str) -> String {
+        let app = router(state.clone());
+        // An unknown token is an ordinary 404: the endpoint does not
+        // disclose whether the link ever existed
+        let (status, _, _) = get(app.clone(), &format!("{path_prefix}/zzzzzzzzzzzz")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Rotating the token kills the old link immediately
+        let fresh = state.export.token.rotate(&state.pool).await.unwrap();
+        assert_ne!(fresh, token);
+        let (status, _, _) = get(app.clone(), &format!("{path_prefix}/{token}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = get(app, &format!("{path_prefix}/{fresh}")).await;
+        assert_eq!(status, StatusCode::OK);
+        fresh
+    }
+
     #[tokio::test]
     async fn alive_export_link_serves_only_alive_proxies() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         make_source(&state, "srcA0000000").await;
         ingest(
             &state,
@@ -2566,31 +3344,25 @@ mod tests {
             ],
         )
         .await;
-        sqlx::query("UPDATE proxies SET status = 'alive' WHERE host = 'h1.example.com'")
-            .execute(&state.pool)
-            .await
-            .unwrap();
-        sqlx::query("UPDATE proxies SET status = 'quarantine' WHERE host = 'h2.example.com'")
-            .execute(&state.pool)
-            .await
-            .unwrap();
+        set_status(&state, Some("h1.example.com"), ProxyStatus::Alive).await;
+        set_status(&state, Some("h2.example.com"), ProxyStatus::Quarantine).await;
 
-        let token = crate::alive_export::ensure_token(&state.pool)
-            .await
-            .unwrap();
+        let token = state.export.token.current(&state.pool).await.unwrap();
         let (status, _, body) = get(router(state.clone()), &format!("/export/alive/{token}")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("h1.example.com"), "{body:?}");
-        // Quarantined and never-probed proxies stay out.
+        // Quarantined and never-probed proxies stay out
         assert!(!body.contains("h2.example.com"), "{body:?}");
         assert!(!body.contains("h3.example.com"), "{body:?}");
 
-        // An unknown token is an ordinary 404: the endpoint does not
-        // disclose whether the link ever existed.
-        let (status, _, _) = get(router(state.clone()), "/export/alive/zzzzzzzzzzzz").await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        // The ready link is the other tier: the quarantined and the
+        // never-probed hosts stay out of it too
+        let (status, _, body) = get(router(state.clone()), &format!("/export/ready/{token}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("h2.example.com"), "{body:?}");
+        assert!(!body.contains("h3.example.com"), "{body:?}");
 
-        // The download variant attaches a dated file name.
+        // The download variant attaches a dated file name
         let (_, headers, _) = get(
             router(state.clone()),
             &format!("/export/alive/{token}?download=1"),
@@ -2602,24 +3374,19 @@ mod tests {
             "{disposition}"
         );
 
-        // Rotating the token kills the old link immediately.
-        let fresh = crate::alive_export::rotate_token(&state.pool)
-            .await
-            .unwrap();
-        assert_ne!(fresh, token);
-        let (status, _, _) = get(router(state.clone()), &format!("/export/alive/{token}")).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Unknown token and rotation: the shared lifecycle tail
+        let fresh = assert_token_lifecycle(&state, "/export/alive", &token).await;
         let (status, _, body) = get(router(state), &format!("/export/alive/{fresh}")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("h1.example.com"), "{body:?}");
     }
 
-    /// The ready export link: the same shared
-    /// token, but only the tunnel-verified `ready` tier is served, an
-    /// `alive` (unverified) proxy stays out, and rotation kills both links.
+    /// The ready export link: the same shared token, but only the
+    /// tunnel-verified `ready` tier is served, and rotation kills both
+    /// links.
     #[tokio::test]
     async fn ready_export_link_serves_only_the_verified_tier() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         make_source(&state, "srcA0000000").await;
         ingest(
             &state,
@@ -2630,41 +3397,37 @@ mod tests {
             ],
         )
         .await;
-        sqlx::query("UPDATE proxies SET status = 'alive' WHERE host = 'h1.example.com'")
-            .execute(&state.pool)
-            .await
-            .unwrap();
-        sqlx::query("UPDATE proxies SET status = 'ready' WHERE host = 'h2.example.com'")
-            .execute(&state.pool)
-            .await
-            .unwrap();
+        set_status(&state, Some("h1.example.com"), ProxyStatus::Alive).await;
+        set_status(&state, Some("h2.example.com"), ProxyStatus::Ready).await;
 
-        let token = crate::alive_export::ensure_token(&state.pool)
-            .await
-            .unwrap();
+        let token = state.export.token.current(&state.pool).await.unwrap();
         let (status, _, body) = get(router(state.clone()), &format!("/export/ready/{token}")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("export/ready"), "title block: {body:?}");
         assert!(body.contains("h2.example.com"), "{body:?}");
-        // The plain alive tier stays out, the links are disjoint.
+        // The plain alive tier stays out, the links are disjoint
         assert!(!body.contains("h1.example.com"), "{body:?}");
 
-        // The same token opens the alive link with the complementary set.
+        // The same token opens the alive link with the complementary set
         let (status, _, body) = get(router(state.clone()), &format!("/export/alive/{token}")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("h1.example.com"), "{body:?}");
         assert!(!body.contains("h2.example.com"), "{body:?}");
 
-        // An unknown token is the same ordinary 404.
-        let (status, _, _) = get(router(state.clone()), "/export/ready/zzzzzzzzzzzz").await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        // The download variant attaches a dated file name
+        let (_, headers, _) = get(
+            router(state.clone()),
+            &format!("/export/ready/{token}?download=1"),
+        )
+        .await;
+        let disposition = header_str(&headers, "content-disposition").unwrap_or_default();
+        assert!(
+            disposition.starts_with("attachment; filename=\"fumox-ready-"),
+            "{disposition}"
+        );
 
-        // Rotation kills both links, one secret, one rotation.
-        let fresh = crate::alive_export::rotate_token(&state.pool)
-            .await
-            .unwrap();
-        let (status, _, _) = get(router(state.clone()), &format!("/export/ready/{token}")).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Unknown token and rotation: the shared lifecycle tail
+        let fresh = assert_token_lifecycle(&state, "/export/ready", &token).await;
         let (status, _, body) = get(router(state), &format!("/export/ready/{fresh}")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("h2.example.com"), "{body:?}");
@@ -2672,9 +3435,7 @@ mod tests {
 
     #[test]
     fn url_list_header_block_sanitizes_and_formats() {
-        // Newlines in a crafted profile name must not inject forged
-        // comment lines into the output.
-        let block = url_list_header_block("evil\n# nodes count: 999", 6, 42);
+        let block = url_list_header_block("evil\n# nodes count: 999", Some(6), 42);
         let lines: Vec<&str> = block.lines().collect();
         assert_eq!(
             lines[0], "# profile-title: evil # nodes count: 999",
@@ -2688,11 +3449,19 @@ mod tests {
                 && lines[3].ends_with('Z'),
             "{block:?}"
         );
+        // No interval to advertise: the line is left out entirely rather
+        // than claiming a schedule that does not exist
+        let bare = url_list_header_block("plain", None, 7);
+        assert!(
+            !bare.contains("profile-update-interval"),
+            "an export-style block must not claim an update interval: {bare:?}"
+        );
+        assert!(bare.contains("# nodes count: 7"), "{bare:?}");
     }
 
     #[tokio::test]
-    async fn url_list_header_block_on_all_three_endpoints() {
-        let state = test_state().await;
+    async fn url_list_header_block_on_every_render_endpoint() {
+        let (_dir, state) = test_state().await;
         make_source(&state, "srcA0000000").await;
         make_profile(&state, "profA0000000", &["srcA0000000"]).await;
         ingest(
@@ -2704,56 +3473,47 @@ mod tests {
             ],
         )
         .await;
-        // Both proxies alive: they appear in /sub, /src and the alive export.
-        sqlx::query("UPDATE proxies SET status = 'alive'")
-            .execute(&state.pool)
-            .await
-            .unwrap();
-        let token = crate::alive_export::ensure_token(&state.pool)
-            .await
-            .unwrap();
+        // One proxy per tier: /sub and /src serve both live tiers, the two
+        // exports are disjoint
+        set_status(&state, Some("h1.example.com"), ProxyStatus::Alive).await;
+        set_status(&state, Some("h2.example.com"), ProxyStatus::Ready).await;
+        let token = state.export.token.current(&state.pool).await.unwrap();
 
         let app = router(state);
         for (uri, title, count) in [
             ("/sub/profA0000000", "Profile profA0000000", "2"),
             ("/src/srcA0000000", "source srcA0000000", "2"),
-            (&format!("/export/alive/{token}"), "export/alive", "2"),
+            (&format!("/export/alive/{token}"), "export/alive", "1"),
+            (&format!("/export/ready/{token}"), "export/ready", "1"),
         ] {
             let (status, _, body) = get(app.clone(), uri).await;
             assert_eq!(status, StatusCode::OK, "{uri}");
+            // The title line is the one that differs between endpoints
             let lines: Vec<&str> = body.lines().collect();
             assert_eq!(
                 lines[0],
                 format!("# profile-title: {title}"),
                 "{uri}: {body:?}"
             );
-            assert_eq!(lines[1], "# profile-update-interval: 1", "{uri}: {body:?}");
             assert_eq!(
-                lines[2],
-                format!("# nodes count: {count}"),
+                proxy_lines(&body),
+                count.parse::<usize>().unwrap(),
                 "{uri}: {body:?}"
             );
-            assert!(
-                lines[3].starts_with("# generated by: fumox "),
-                "{uri}: {body:?}"
-            );
-            // The proxy lines follow after the block.
-            assert_eq!(lines.len(), 6, "{uri}: {body:?}");
         }
     }
 
     #[tokio::test]
     async fn src_interval_rounds_ttl_up_to_whole_hours() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         let mut source = make_source(&state, "srcA0000000").await;
-        // 90 minutes → 2 hours (rounded up, never 0).
+        // 90 minutes → 2 hours (rounded up, never 0)
         source.cache_ttl_seconds = 5400;
-        sources::update(&state.pool, &source).await.unwrap();
-        ingest(&state, "srcA0000000", &[entry("a", "h1.example.com", 443)]).await;
-        sqlx::query("UPDATE proxies SET status = 'alive'")
-            .execute(&state.pool)
+        sources::update_settings(&state.pool, &source)
             .await
             .unwrap();
+        ingest(&state, "srcA0000000", &[entry("a", "h1.example.com", 443)]).await;
+        set_status(&state, None, ProxyStatus::Alive).await;
 
         let (status, _, body) = get(router(state), "/src/srcA0000000").await;
         assert_eq!(status, StatusCode::OK);
@@ -2762,20 +3522,20 @@ mod tests {
 
     #[tokio::test]
     async fn processed_cache_serves_snapshot_until_invalidated() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         make_source(&state, "srcA0000000").await;
         make_profile(&state, "profA0000000", &["srcA0000000"]).await;
         ingest(&state, "srcA0000000", &[entry("a", "h1.example.com", 443)]).await;
 
         let (_, _, first) = get(router(state.clone()), "/sub/profA0000000").await;
 
-        // A new proxy lands in the DB, but the fresh cache entry wins.
+        // A new proxy lands in the DB, but the fresh cache entry wins
         ingest(&state, "srcA0000000", &[entry("b", "h9.example.com", 443)]).await;
         let (_, _, cached) = get(router(state.clone()), "/sub/profA0000000").await;
         assert_eq!(first, cached);
         assert!(!cached.contains("h9.example.com"));
 
-        // Admin save handlers invalidate on change; the next render sees it.
+        // Admin save handlers invalidate on change; the next render sees it
         state.caches.invalidate_profile("profA0000000").await;
         let (_, _, refreshed) = get(router(state), "/sub/profA0000000").await;
         assert!(refreshed.contains("h9.example.com"));
@@ -2783,13 +3543,15 @@ mod tests {
 
     #[tokio::test]
     async fn source_pipeline_filters_protocols() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         let mut source = make_source(&state, "srcA0000000").await;
         source.pipeline = Some(serde_json::json!({
             "version": 1,
             "filter": { "protocols": ["trojan"] }
         }));
-        sources::update(&state.pool, &source).await.unwrap();
+        sources::update_settings(&state.pool, &source)
+            .await
+            .unwrap();
         make_profile(&state, "profA0000000", &["srcA0000000"]).await;
         let mut trojan = entry("t", "h2.example.com", 443);
         trojan.scheme = Scheme::Trojan;
@@ -2808,97 +3570,107 @@ mod tests {
         assert!(!body.contains("vless://"));
     }
 
+    /// Both structured formats serve their own document shape: the content
+    /// type matches, two servers sharing a name come out with the
+    /// auto-suffix collision break, and an unsupported entry does not grow
+    /// a broken record.
     #[tokio::test]
-    async fn clash_profile_serves_yaml() {
-        let state = test_state().await;
-        make_source(&state, "srcA0000000").await;
-        let mut profile = make_profile(&state, "profA0000000", &["srcA0000000"]).await;
-        profile.output_format = OutputFormat::Clash;
-        profiles::update(&state.pool, &profile).await.unwrap();
-        // Two servers sharing a name (collision → auto-suffix) plus an
-        // unsupported tuic entry that must be skipped.
-        let mut tuic = entry("t", "h3.example.com", 443);
-        tuic.scheme = Scheme::Tuic;
-        ingest(
-            &state,
-            "srcA0000000",
-            &[
-                entry("a", "h1.example.com", 443),
-                entry("a", "h2.example.com", 443),
-                tuic,
-            ],
-        )
-        .await;
+    async fn structured_profile_formats_serve_their_document_shape() {
+        for (format, content_type, shape_key) in [
+            (OutputFormat::Clash, "text/yaml; charset=utf-8", "proxies"),
+            (
+                OutputFormat::SingBox,
+                "application/json; charset=utf-8",
+                "outbounds",
+            ),
+        ] {
+            let kind = format.as_str();
+            let (_dir, state) = test_state().await;
+            make_source(&state, "srcA0000000").await;
+            make_profile_with_format(&state, "profA0000000", &["srcA0000000"], format).await;
+            // Two servers sharing a name (collision → auto-suffix) plus an
+            // unsupported tuic entry that must be skipped
+            let mut tuic = entry("t", "h3.example.com", 443);
+            tuic.scheme = Scheme::Tuic;
+            ingest(
+                &state,
+                "srcA0000000",
+                &[
+                    entry("a", "h1.example.com", 443),
+                    entry("a", "h2.example.com", 443),
+                    tuic,
+                ],
+            )
+            .await;
 
-        let (status, headers, body) = get(router(state), "/sub/profA0000000").await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            header_str(&headers, "content-type"),
-            Some("text/yaml; charset=utf-8")
-        );
-        let parsed: serde_norway::Value =
-            serde_norway::from_str(&body).expect("body must be valid YAML");
-        let proxies = parsed["proxies"]
-            .as_sequence()
-            .expect("proxies must be a list");
-        assert_eq!(proxies.len(), 2, "tuic must be skipped: {body:?}");
-        assert_eq!(proxies[0]["type"].as_str(), Some("vless"));
-        assert_eq!(proxies[0]["name"].as_str(), Some("a"));
-        assert_eq!(proxies[1]["name"].as_str(), Some("a (2)"));
-        assert_eq!(proxies[0]["server"].as_str(), Some("h1.example.com"));
+            let (status, headers, body) = get(router(state), "/sub/profA0000000").await;
+            assert_eq!(status, StatusCode::OK, "{kind}");
+            assert_eq!(
+                header_str(&headers, "content-type"),
+                Some(content_type),
+                "{kind}"
+            );
+            assert!(
+                !body.contains("h3.example.com"),
+                "tuic must be skipped: {kind}: {body:?}"
+            );
+            // (name/tag, type, server) of every record, read from the
+            // format's own document shape
+            let records: Vec<(String, String, String)> = match format {
+                OutputFormat::Clash => {
+                    let parsed: serde_norway::Value =
+                        serde_norway::from_str(&body).expect("body must be valid YAML");
+                    parsed[shape_key]
+                        .as_sequence()
+                        .expect("proxies must be a list")
+                        .iter()
+                        .map(|r| {
+                            (
+                                r["name"].as_str().unwrap_or_default().to_string(),
+                                r["type"].as_str().unwrap_or_default().to_string(),
+                                r["server"].as_str().unwrap_or_default().to_string(),
+                            )
+                        })
+                        .collect()
+                }
+                OutputFormat::SingBox => {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&body).expect("body must be valid JSON");
+                    parsed[shape_key]
+                        .as_array()
+                        .expect("outbounds must be an array")
+                        .iter()
+                        .map(|r| {
+                            (
+                                r["tag"].as_str().unwrap_or_default().to_string(),
+                                r["type"].as_str().unwrap_or_default().to_string(),
+                                r["server"].as_str().unwrap_or_default().to_string(),
+                            )
+                        })
+                        .collect()
+                }
+                OutputFormat::UriList | OutputFormat::Base64 => unreachable!(),
+            };
+            assert_eq!(records.len(), 2, "tuic must be skipped: {kind}: {body:?}");
+            assert_eq!(records[0].0, "a", "{kind}: {body:?}");
+            assert_eq!(records[0].1, "vless", "{kind}: {body:?}");
+            assert_eq!(records[0].2, "h1.example.com", "{kind}: {body:?}");
+            assert_eq!(records[1].0, "a (2)", "{kind}: {body:?}");
+            assert_eq!(records[1].1, "vless", "{kind}: {body:?}");
+        }
     }
 
-    #[tokio::test]
-    async fn singbox_profile_serves_json() {
-        let state = test_state().await;
-        make_source(&state, "srcA0000000").await;
-        let mut profile = make_profile(&state, "profA0000000", &["srcA0000000"]).await;
-        profile.output_format = OutputFormat::SingBox;
-        profiles::update(&state.pool, &profile).await.unwrap();
-        ingest(
-            &state,
-            "srcA0000000",
-            &[
-                entry("a", "h1.example.com", 443),
-                entry("a", "h2.example.com", 443),
-            ],
-        )
-        .await;
-
-        let (status, headers, body) = get(router(state), "/sub/profA0000000").await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            header_str(&headers, "content-type"),
-            Some("application/json; charset=utf-8")
-        );
-        let parsed: serde_json::Value =
-            serde_json::from_str(&body).expect("body must be valid JSON");
-        let outbounds = parsed["outbounds"]
-            .as_array()
-            .expect("outbounds must be an array");
-        assert_eq!(outbounds.len(), 2, "{body:?}");
-        assert_eq!(outbounds[0]["type"].as_str(), Some("vless"));
-        assert_eq!(outbounds[0]["tag"].as_str(), Some("a"));
-        assert_eq!(outbounds[1]["tag"].as_str(), Some("a (2)"));
-        assert_eq!(outbounds[0]["server"].as_str(), Some("h1.example.com"));
-    }
-
+    /// Every output format answers an all-quarantined profile with its
+    /// own valid, proxy-free document and the quarantine warning header.
     #[tokio::test]
     async fn all_quarantined_structured_formats_serve_empty_valid_config() {
-        for (format, kind) in [
-            (OutputFormat::Clash, "clash"),
-            (OutputFormat::SingBox, "singbox"),
-        ] {
-            let state = test_state().await;
+        for format in OutputFormat::all() {
+            let kind = format.as_str();
+            let (_dir, state) = test_state().await;
             make_source(&state, "srcA0000000").await;
-            let mut profile = make_profile(&state, "profA0000000", &["srcA0000000"]).await;
-            profile.output_format = format;
-            profiles::update(&state.pool, &profile).await.unwrap();
+            make_profile_with_format(&state, "profA0000000", &["srcA0000000"], *format).await;
             ingest(&state, "srcA0000000", &[entry("a", "h1.example.com", 443)]).await;
-            sqlx::query("UPDATE proxies SET status = 'quarantine'")
-                .execute(&state.pool)
-                .await
-                .unwrap();
+            set_status(&state, None, ProxyStatus::Quarantine).await;
 
             let (status, headers, body) = get(router(state), "/sub/profA0000000").await;
             assert_eq!(status, StatusCode::OK, "{kind}");
@@ -2907,24 +3679,378 @@ mod tests {
                 Some("all-proxies-quarantined"),
                 "{kind}"
             );
-            match kind {
-                "clash" => {
+            // Dispatch on the enum itself: a new OutputFormat variant has
+            // to answer here too, the missing arm is a compile error
+            match *format {
+                OutputFormat::Clash => {
                     let parsed: serde_norway::Value =
                         serde_norway::from_str(&body).expect("valid YAML");
                     assert!(
                         parsed["proxies"].as_sequence().unwrap().is_empty(),
-                        "{body:?}"
+                        "{kind}: {body:?}"
                     );
                 }
-                _ => {
+                OutputFormat::SingBox => {
                     let parsed: serde_json::Value =
                         serde_json::from_str(&body).expect("valid JSON");
                     assert!(
                         parsed["outbounds"].as_array().unwrap().is_empty(),
-                        "{body:?}"
+                        "{kind}: {body:?}"
                     );
+                }
+                OutputFormat::Base64 => {
+                    // The blob must stay decodable to a bare list
+                    let decoded = base64::engine::general_purpose::STANDARD
+                        .decode(body.trim())
+                        .expect("body must be valid base64");
+                    let text = String::from_utf8(decoded).unwrap();
+                    assert!(!text.contains("://"), "{kind}: {text:?}");
+                }
+                OutputFormat::UriList => {
+                    assert!(body.contains("# nodes count: 0"), "{kind}: {body:?}");
+                    assert!(body.lines().all(|l| l.starts_with('#')), "{kind}: {body:?}");
                 }
             }
         }
+    }
+
+    /// A format that cannot express an entry must say so: the response
+    /// names the warning and the count, and the document carries the
+    /// count as a comment for a file that was copied out of the browser.
+    #[tokio::test]
+    async fn a_clash_profile_reports_the_entries_it_cannot_express() {
+        let (_dir, state) = test_state().await;
+        make_source(&state, "srcA0000000").await;
+        make_profile_with_format(
+            &state,
+            "profA0000000",
+            &["srcA0000000"],
+            OutputFormat::Clash,
+        )
+        .await;
+        ingest(
+            &state,
+            "srcA0000000",
+            &[
+                entry("a", "h1.example.com", 443),
+                entry_with_scheme(Scheme::Naive, "n", "h2.example.com", 443),
+            ],
+        )
+        .await;
+
+        let (status, headers, body) = get(router(state), "/sub/profA0000000").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            header_str(&headers, "x-fumox-warning"),
+            Some("incompatible-entries-skipped")
+        );
+        assert_eq!(header_str(&headers, "x-fumox-skipped"), Some("1"));
+        assert!(
+            body.starts_with("# skipped: 1 (unsupported scheme)"),
+            "{body:?}"
+        );
+        assert!(body.contains("h1.example.com"), "{body:?}");
+    }
+
+    /// The stale verdict and the upstream status code are the same on both
+    /// public endpoints: a source that is down is reported the same way
+    /// whether the subscriber reads the profile or the source.
+    #[tokio::test]
+    async fn a_recoverable_error_serves_stale_on_both_endpoints() {
+        for uri in ["/sub/profA0000000", "/src/srcA0000000"] {
+            let (_dir, state) = test_state().await;
+            make_source(&state, "srcA0000000").await;
+            make_profile(&state, "profA0000000", &["srcA0000000"]).await;
+            ingest(&state, "srcA0000000", &[entry("a", "h1.example.com", 443)]).await;
+            // The live tiers are what the endpoints serve
+            set_status(&state, None, ProxyStatus::Alive).await;
+            sources::record_fetch_outcome(
+                &state.pool,
+                "srcA0000000",
+                &FetchOutcome::Failure {
+                    at: fumox_core::models::now_ts(),
+                    error: "connection timed out",
+                    class: ErrorClass::Network,
+                },
+            )
+            .await
+            .unwrap();
+
+            let (status, headers, body) = get(router(state), uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert!(body.contains("h1.example.com"), "{uri}: {body:?}");
+            assert_eq!(header_str(&headers, "x-fumox-stale"), Some("true"), "{uri}");
+        }
+    }
+
+    /// The unrecoverable verdict is the upstream's status code on both
+    /// endpoints: a subscriber that reads the source directly must not be
+    /// served a snapshot the profile endpoint has already given up on.
+    #[tokio::test]
+    async fn an_unrecoverable_error_answers_the_upstream_code_on_both_endpoints() {
+        for uri in ["/sub/profA0000000", "/src/srcA0000000"] {
+            let (_dir, state) = test_state().await;
+            make_source(&state, "srcA0000000").await;
+            make_profile(&state, "profA0000000", &["srcA0000000"]).await;
+            ingest(&state, "srcA0000000", &[entry("a", "h1.example.com", 443)]).await;
+            fetch_log::insert(
+                &state.pool,
+                &fetch_log::FetchLogEntry {
+                    source_id: "srcA0000000",
+                    fetched_at: fumox_core::models::now_ts(),
+                    ok: false,
+                    http_status: Some(404),
+                    bytes: None,
+                    proxies_found: None,
+                    error: Some("Not Found"),
+                    error_class: Some(ErrorClass::HttpClient),
+                },
+                fetch_log::FetchTiming::default(),
+            )
+            .await
+            .unwrap();
+            sources::record_fetch_outcome(
+                &state.pool,
+                "srcA0000000",
+                &FetchOutcome::Failure {
+                    at: fumox_core::models::now_ts(),
+                    error: "HTTP 404",
+                    class: ErrorClass::HttpClient,
+                },
+            )
+            .await
+            .unwrap();
+
+            let (status, _, _) = get(router(state), uri).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        }
+    }
+
+    /// A successful revalidation replaces the cached snapshot: the stale
+    /// body is served while the background render runs, and the entry
+    /// holds the new content afterwards.
+    #[tokio::test]
+    async fn a_successful_revalidation_replaces_the_cached_snapshot() {
+        let (_dir, state) = test_state().await;
+        make_source(&state, "srcA0000000").await;
+        make_profile(&state, "profA0000000", &["srcA0000000"]).await;
+        ingest(&state, "srcA0000000", &[entry("a", "h1.example.com", 443)]).await;
+
+        // Cold render: a 200 with a full TTL is cached
+        let (status, _, body) = get(router(state.clone()), "/sub/profA0000000").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("h1.example.com"), "{body:?}");
+
+        // Age the entry so the next request takes the stale-while-revalidate
+        // path and spawns a background re-render
+        let cached = state
+            .caches
+            .processed_get("sub:profA0000000")
+            .await
+            .expect("the cold render is cached");
+        state
+            .caches
+            .processed_put_unguarded(
+                "sub:profA0000000",
+                Rendered {
+                    status: cached.status,
+                    body: cached.body.clone(),
+                    content_type: cached.content_type.clone(),
+                    extra_headers: cached.extra_headers.clone(),
+                    fresh_until: 0,
+                    source_ids: cached.source_ids.clone(),
+                },
+            )
+            .await;
+
+        // A new proxy arrives while the snapshot is stale
+        ingest(
+            &state,
+            "srcA0000000",
+            &[
+                entry("a", "h1.example.com", 443),
+                entry("b", "h2.example.com", 443),
+            ],
+        )
+        .await;
+
+        let (status, _, body) = get(router(state.clone()), "/sub/profA0000000").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("h1.example.com"), "{body:?}");
+        assert!(
+            !body.contains("h2.example.com"),
+            "the stale body is served: {body:?}"
+        );
+
+        let mut refreshed = None;
+        for _ in 0..200 {
+            let entry = state.caches.processed_get("sub:profA0000000").await;
+            if let Some(entry) = entry
+                && String::from_utf8_lossy(&entry.body).contains("h2.example.com")
+            {
+                refreshed = Some(entry);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let refreshed = refreshed.expect("the revalidation must replace the snapshot");
+        assert!(
+            String::from_utf8_lossy(&refreshed.body).contains("h2.example.com"),
+            "{:?}",
+            String::from_utf8_lossy(&refreshed.body)
+        );
+    }
+
+    /// A leader that never finishes must not park the waiters behind it:
+    /// the waiter answers "render in progress" when its own deadline
+    /// passes, and the client retries.
+    #[tokio::test(start_paused = true)]
+    async fn a_wedged_render_leader_answers_render_in_progress() {
+        let state = state_without_a_database();
+        // A claim that is taken and never released: the leader is stuck
+        let claim = state
+            .caches
+            .begin_inline_render("sub:profA0000000", Vec::new())
+            .await;
+        assert!(matches!(claim, InlineClaim::Leader(_)));
+        let _claim = claim;
+
+        let response = serve_cached(
+            &state,
+            "sub:profA0000000".to_string(),
+            || async { Vec::new() },
+            || async { unreachable!("the waiter must not render") },
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let retry_after = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .expect("a retryable 503 must carry Retry-After");
+        assert!(retry_after > 0);
+        let body = body_of(response).await;
+        assert!(body.contains("render in progress"), "{body:?}");
+    }
+
+    /// A leader whose render outruns the deadline answers "render timed
+    /// out" and lets the next request render again; the verdict is
+    /// remembered for a moment, so a burst behind a broken upstream costs
+    /// one render rather than one per waiter.
+    #[tokio::test(start_paused = true)]
+    async fn an_overrunning_render_answers_render_timed_out() {
+        let state = state_without_a_database();
+        let key = "sub:profA0000000";
+        let renders = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+
+        let leader_state = state.clone();
+        let leader_renders = renders.clone();
+        let leader_started = started.clone();
+        let leader = tokio::spawn(async move {
+            serve_cached(
+                &leader_state,
+                key.to_string(),
+                || async { Vec::new() },
+                move || {
+                    let renders = leader_renders.clone();
+                    let started = leader_started.clone();
+                    async move {
+                        renders.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        started.notify_one();
+                        tokio::time::sleep(Duration::from_secs(WAIT_FOR_LEADER.as_secs() * 2))
+                            .await;
+                        Ok(Rendered {
+                            status: 200,
+                            body: Bytes::new(),
+                            content_type: "text/plain; charset=utf-8".to_string(),
+                            extra_headers: Vec::new(),
+                            fresh_until: 0,
+                            source_ids: Vec::new(),
+                        })
+                    }
+                },
+            )
+            .await
+        });
+        started.notified().await;
+
+        // The next request is the leader's waiter
+        let waiter_state = state.clone();
+        let waiter = tokio::spawn(async move {
+            serve_cached(
+                &waiter_state,
+                key.to_string(),
+                || async { Vec::new() },
+                || async { unreachable!("the waiter must not render") },
+            )
+            .await
+        });
+
+        let leader_response = leader.await.unwrap();
+        assert_eq!(leader_response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let leader_body = body_of(leader_response).await;
+        assert!(leader_body.contains("render timed out"), "{leader_body:?}");
+
+        let waiter_response = waiter.await.unwrap();
+        assert_eq!(waiter_response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let waiter_body = body_of(waiter_response).await;
+        assert!(waiter_body.contains("render timed out"), "{waiter_body:?}");
+
+        // The failed render's verdict is repeated instead of the same
+        // failing render running again
+        let next_state = state.clone();
+        let next = tokio::spawn(async move {
+            serve_cached(
+                &next_state,
+                key.to_string(),
+                || async { Vec::new() },
+                || async { unreachable!("the failed verdict must be repeated") },
+            )
+            .await
+        });
+        let next_response = next.await.unwrap();
+        assert_eq!(next_response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let next_body = body_of(next_response).await;
+        assert!(next_body.contains("render timed out"), "{next_body:?}");
+        assert_eq!(
+            renders.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one render, not one per waiter"
+        );
+    }
+
+    /// A state without a database. The paused clock of the timeout tests
+    /// breaks the pool's acquire timeout: the timer fires in virtual time
+    /// while the real I/O is still in flight. The tests that use it never
+    /// query the database.
+    fn state_without_a_database() -> AppState {
+        let pool = fumox_core::db::DbPool::connect_lazy("sqlite::memory:").unwrap();
+        let geo_cfg = fumox_core::config::GeoConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        AppState::new(
+            pool,
+            Caches::new(),
+            Arc::new(GeoResolver::new(&geo_cfg)),
+            PublicRateLimits::unlimited(),
+            Vec::new(),
+            fumox_core::config::TrustedHeader::None,
+            Vec::new(),
+            crate::alive_export::ExportState::new(
+                fumox_core::config::ServerConfig::default().export_max_rows,
+                crate::alive_export::TokenCache::new(),
+            ),
+        )
+    }
+
+    /// The body of a response, as text.
+    async fn body_of(response: Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 }

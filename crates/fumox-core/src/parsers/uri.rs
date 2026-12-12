@@ -1,5 +1,5 @@
 //! Shared URI mechanics for the line-oriented proxy schemes
-//! (vless, trojan, hysteria2, tuic, mieru, socks5, naive).
+//! (vless, trojan, hysteria2, tuic, mieru, socks5, snell, anytls, naive).
 //!
 //! Subscription URIs in the wild routinely violate RFC 3986, raw UTF-8
 //! fragments, raw `?` inside parameter values, mixed-case keys, junk
@@ -15,12 +15,14 @@
 //!   percent-encoded), so serialization can reproduce the original bytes.
 //!
 //! The value vocabulary is not URI-only: the Clash and sing-box parsers feed
-//! the same [`Param`] list with *decoded* text taken from YAML/JSON scalars,
+//! the same [`Param`] list with decoded text taken from YAML/JSON scalars,
 //! so a stored value may carry a raw `&` or `#`. Serialization therefore
 //! escapes the characters that would otherwise break the emitted line (see
 //! `encode_query_delimiters`).
 
 use std::borrow::Cow;
+
+use base64::Engine;
 
 use crate::models::{Param, ProxyEntry, Scheme};
 
@@ -29,8 +31,8 @@ pub struct UriSchemeSpec {
     pub scheme: Scheme,
     /// URI prefix emitted on serialization, e.g. `"vless://"`.
     pub prefix: &'static str,
-    /// Lower-cased keys recognized as defined parameters of this scheme.
-    /// Anything else is kept as an unknown pass-through parameter.
+    /// Lower-cased keys recognized as defined parameters of this scheme;
+    /// anything else is kept as an unknown pass-through parameter.
     pub known_keys: &'static [&'static str],
     /// Whether a missing credential makes the line invalid.
     pub credential_required: bool,
@@ -118,10 +120,8 @@ pub static TUIC_SPEC: UriSchemeSpec = UriSchemeSpec {
 
 /// Render a host for a `host:port` context: an IPv6 literal must be
 /// bracketed (`[2001:db8::1]:443`) or the concatenation is not a parseable
-/// `host:port` at all, both directions of the round-trip and every
-/// consumer of the subscription output rely on that. `parse_hostport`
-/// strips the brackets on input, so round-tripping stays byte-stable for
-/// bracketed feeds too. Everything else (hostnames, IPv4) passes through.
+/// `host:port` at all. `parse_hostport` strips the brackets on input, so
+/// round-tripping stays byte-stable for bracketed feeds too.
 pub(crate) fn host_for_uri(host: &str) -> String {
     if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")
@@ -141,7 +141,7 @@ pub static SOCKS5_SPEC: UriSchemeSpec = UriSchemeSpec {
     scheme: Scheme::Socks5,
     prefix: "socks5://",
     known_keys: &[],
-    // socks5 lines without authentication do exist in the wild.
+    // socks5 lines without authentication do exist in the wild
     credential_required: false,
 };
 
@@ -167,12 +167,58 @@ pub static ANYTLS_SPEC: UriSchemeSpec = UriSchemeSpec {
     credential_required: true,
 };
 
+/// The synthetic parameter that carries the naive transport (`https` / `quic`).
+///
+/// The transport is part of the scheme identity (`naive+https://` vs
+/// `naive+quic://`), not a client-facing query key: the parser attaches it,
+/// the serializer consumes it to rebuild the prefix, and it never appears in
+/// an emitted URI.
+pub const NAIVE_TRANSPORT_PARAM: &str = "naive_transport";
+
 pub static NAIVE_SPEC: UriSchemeSpec = UriSchemeSpec {
     scheme: Scheme::Naive,
     prefix: "naive+https://",
-    known_keys: &["sni", "naive_transport"],
+    known_keys: &["sni", NAIVE_TRANSPORT_PARAM],
     credential_required: true,
 };
+
+/// The scheme registry: the shared spec of every URI-family [`Scheme`],
+/// keyed by the enum itself. The match is exhaustive over `Scheme`, so a
+/// new variant without a registry entry is a compile error here — not a
+/// runtime panic on the serialization path (`serialize` reads this table;
+/// `parse_line` reaches it through [`spec_for`]).
+///
+/// Not in the table: `ss` and `vmess` (bespoke payload formats) and the
+/// `naive+<transport>` family (the transport is scheme identity, see
+/// [`NAIVE_SPEC`]) — they have their own serializers.
+pub fn spec_of_scheme(scheme: Scheme) -> Option<&'static UriSchemeSpec> {
+    Some(match scheme {
+        Scheme::Vless => &VLESS_SPEC,
+        Scheme::Trojan => &TROJAN_SPEC,
+        Scheme::Hysteria2 => &HYSTERIA2_SPEC,
+        Scheme::Tuic => &TUIC_SPEC,
+        Scheme::Mieru => &MIERU_SPEC,
+        Scheme::Socks5 => &SOCKS5_SPEC,
+        Scheme::Snell => &SNELL_SPEC,
+        Scheme::AnyTls => &ANYTLS_SPEC,
+        Scheme::Ss | Scheme::Vmess | Scheme::Naive => return None,
+    })
+}
+
+/// The wire-spelling half of the registry: one lookup from the lower-cased
+/// scheme string onto the shared spec, with the aliases real feeds use
+/// (`hy2` for `hysteria2`). The spellings come from [`Scheme::aliases`] —
+/// the same source `FromStr` reads — so a spelling one side accepts the
+/// other accepts too. The loop instead of `str::parse` keeps the
+/// unknown-scheme hot path allocation-free (`FromStr` builds its error
+/// message eagerly).
+pub fn spec_for(scheme: &str) -> Option<&'static UriSchemeSpec> {
+    let parsed = Scheme::all()
+        .iter()
+        .copied()
+        .find(|s| s.aliases().contains(&scheme))?;
+    spec_of_scheme(parsed)
+}
 
 /// Decomposed URI with every component kept verbatim.
 #[derive(Debug)]
@@ -260,14 +306,28 @@ pub fn parse_hostport(s: &str) -> Result<(String, u16), String> {
         let (host, port) = s
             .rsplit_once(':')
             .ok_or_else(|| "missing port in host:port".to_string())?;
+        if host.contains(':') {
+            // An unbracketed IPv6 literal: `2001:db8::1:443` would be split
+            // into the host `2001:db8::1` and the port 443, and the client
+            // would dial the wrong address
+            return Err("IPv6 host must be bracketed".to_string());
+        }
         (host.to_string(), port)
     };
     if host.is_empty() {
         return Err("empty host".to_string());
     }
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| format!("invalid port: {port_str:?}"))?;
+    let port: u16 = port_str.parse().map_err(|_| {
+        // A junk "port" can be arbitrarily long; keep the diagnostic
+        // bounded (the caller logs the line truncated as well)
+        format!("invalid port: {:?}", super::truncate_utf8(port_str, 16))
+    })?;
+    // Port 0 is the listener's "any port" bind convention, not an address a
+    // client could dial, so a line carrying it is malformed feed content
+    // The schema CHECK (migration 0018) is the second gate behind this one
+    if port == 0 {
+        return Err("port 0 is not a valid proxy port".to_string());
+    }
     Ok((host, port))
 }
 
@@ -293,8 +353,8 @@ pub const MAX_PARAM_BYTES: usize = 8 * 1024;
 ///
 /// `raw_line` is persisted verbatim onto every stored row, so an oversized
 /// line is a storage bomb, not just a parse cost, a full 10 MiB fetch of a
-/// single line became ~20 MiB of SQLite data per row per refresh (security
-/// audit v2, 2026-09-09, F13). Legitimate proxy lines are well under 4 KiB.
+/// single line became ~20 MiB of SQLite data per row per refresh.
+/// Legitimate proxy lines are well under 4 KiB.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
 
 /// Parse a raw query string into ordered parameters.
@@ -302,14 +362,16 @@ pub const MAX_LINE_BYTES: usize = 64 * 1024;
 /// Pairs are split on the first `=` only, so values may contain further `=`
 /// and `?`. Empty segments (a leading, trailing or doubled `&`) are kept as
 /// empty-key params so serialization can reproduce them byte-for-byte.
-/// Values keep their percent-encoding untouched.
+/// Values keep their percent-encoding untouched. A segment without `=` at
+/// all is a bare key ([`Param::bare`]), a different spelling from an empty
+/// value (`k=`), and serialization emits each form back as it was read.
 ///
 /// Fails when the query exceeds [`MAX_QUERY_PARAMS`] or any single key or
 /// value exceeds [`MAX_PARAM_BYTES`]; truncating instead would silently
 /// break the round-trip guarantee.
 pub fn parse_query(query: &str) -> Result<Vec<Param>, String> {
     // Count before allocating: `split` is lazy, so this never materializes
-    // the oversized parameter list.
+    // the oversized parameter list
     let count = query.split('&').count();
     if count > MAX_QUERY_PARAMS {
         return Err(format!(
@@ -318,7 +380,7 @@ pub fn parse_query(query: &str) -> Result<Vec<Param>, String> {
     }
     let mut params = Vec::with_capacity(count);
     for pair in query.split('&') {
-        // Size caps run before any allocation for the pair (F13).
+        // Size caps run before any allocation for the pair
         match pair.split_once('=') {
             Some((key, value)) => {
                 check_param_size(key, value)?;
@@ -326,6 +388,7 @@ pub fn parse_query(query: &str) -> Result<Vec<Param>, String> {
                     key: key.to_string(),
                     value: value.to_string(),
                     known: false,
+                    bare: false,
                 });
             }
             None => {
@@ -334,6 +397,9 @@ pub fn parse_query(query: &str) -> Result<Vec<Param>, String> {
                     key: pair.to_string(),
                     value: String::new(),
                     known: false,
+                    // No `=` in the segment: serialization must emit the
+                    // bare key, not `k=`
+                    bare: true,
                 });
             }
         }
@@ -341,7 +407,6 @@ pub fn parse_query(query: &str) -> Result<Vec<Param>, String> {
     Ok(params)
 }
 
-/// Enforce [`MAX_PARAM_BYTES`] on one key/value pair.
 fn check_param_size(key: &str, value: &str) -> Result<(), String> {
     if key.len() > MAX_PARAM_BYTES || value.len() > MAX_PARAM_BYTES {
         return Err(format!(
@@ -355,7 +420,8 @@ fn check_param_size(key: &str, value: &str) -> Result<(), String> {
 
 /// Serialize ordered parameters back into a query string (`k=v&k=v`).
 /// Empty-key params serialize as empty segments, reproducing the occasional
-/// `?&k=v` / `k=v&` quirks of real feeds.
+/// `?&k=v` / `k=v&` quirks of real feeds; bare keys ([`Param::bare`])
+/// serialize without the `=` they never had.
 ///
 /// Keys go through `encode_query_key`, values through
 /// `encode_query_delimiters`: a key carrying a raw `=` would shift the
@@ -367,6 +433,8 @@ pub fn serialize_query(params: &[Param]) -> String {
         .map(|p| {
             if p.key.is_empty() && p.value.is_empty() {
                 String::new()
+            } else if p.bare {
+                encode_query_key(&p.key).into_owned()
             } else {
                 format!(
                     "{}={}",
@@ -413,13 +481,22 @@ fn encode_query_chars(raw: &str, in_key: bool) -> Cow<'_, str> {
         if must_encode(ch, in_key) {
             let mut buf = [0u8; 4];
             for byte in ch.encode_utf8(&mut buf).as_bytes() {
-                out.push_str(&format!("%{byte:02X}"));
+                push_hex_escape(&mut out, *byte);
             }
         } else {
             out.push(ch);
         }
     }
     Cow::Owned(out)
+}
+
+/// Append `%XX` (upper-case hex) for one byte, without the intermediate
+/// `format!` allocation the naive spelling would pay per byte.
+fn push_hex_escape(out: &mut String, byte: u8) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out.push('%');
+    out.push(HEX[(byte >> 4) as usize] as char);
+    out.push(HEX[(byte & 0x0f) as usize] as char);
 }
 
 /// Lenient percent-decoding: valid `%XX` escapes are decoded, anything else
@@ -430,6 +507,36 @@ pub fn percent_decode(s: &str) -> String {
     percent_encoding::percent_decode_str(s)
         .decode_utf8_lossy()
         .into_owned()
+}
+
+/// Lenient base64 decoder: accepts both standard and URL-safe alphabets,
+/// with or without padding. Returns `None` on invalid input.
+///
+/// Shared by every parser that decodes a feed-controlled base64 payload
+/// (the ss userinfo/legacy blob, the vmess JSON line, the whole-payload
+/// unwrapping in `parse_subscription`), so the alphabets the wild accepts
+/// are decided in one place.
+pub fn decode_b64_lenient(input: &str) -> Option<Vec<u8>> {
+    if input.is_empty() {
+        return None;
+    }
+    let normalized: String = input
+        .chars()
+        .map(|c| match c {
+            '-' => '+',
+            '_' => '/',
+            c => c,
+        })
+        .collect();
+    let padded = match normalized.len() % 4 {
+        2 => format!("{normalized}=="),
+        3 => format!("{normalized}="),
+        0 => normalized,
+        _ => return None, // length % 4 == 1 is never valid base64
+    };
+    base64::engine::general_purpose::STANDARD
+        .decode(padded.as_bytes())
+        .ok()
 }
 
 /// Percent-encode a display name for use as a URI fragment.
@@ -444,7 +551,7 @@ pub fn encode_fragment(name: &str) -> String {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
             out.push(byte as char);
         } else {
-            out.push_str(&format!("%{byte:02X}"));
+            push_hex_escape(&mut out, byte);
         }
     }
     out
@@ -466,6 +573,10 @@ pub fn parse_with_spec(
 ) -> Result<ProxyEntry, String> {
     let parts = split_uri(rest)?;
     let credential = match parts.userinfo {
+        // An `@` with nothing before it is as unusable as no `@` at all
+        Some(userinfo) if spec.credential_required && userinfo.is_empty() => {
+            return Err("empty credential".to_string());
+        }
         Some(userinfo) => userinfo,
         None if spec.credential_required => {
             return Err("missing credential".to_string());
@@ -486,23 +597,70 @@ pub fn parse_with_spec(
         params,
         raw_path: parts.raw_path,
         raw_line: raw_line.to_string(),
+        canonical: None,
     })
 }
 
-/// Generic serializer for the `userinfo@host:port[?query][#name]` family.
+/// Percent-encode the structural characters of a field that is emitted
+/// verbatim into a URI.
 ///
-/// The credential is emitted exactly as stored and parameter values keep
-/// their percent-encoding (only the characters that would break the query
-/// are escaped, see `encode_query_delimiters`); the name is re-encoded
-/// with [`encode_fragment`].
-pub fn serialize_with_spec(spec: &UriSchemeSpec, entry: &ProxyEntry) -> String {
-    let mut out = String::with_capacity(128);
-    out.push_str(spec.prefix);
-    if !entry.credential.is_empty() {
-        out.push_str(&entry.credential);
-        out.push('@');
+/// `%` is left alone on purpose: the URI parsers store the userinfo and the
+/// host still percent-encoded, so re-encoding `%` would turn every `%2F` into
+/// `%252F` and break the byte-exact round-trip.
+fn encode_structural<'a>(raw: &'a str, chars: &[char]) -> Cow<'a, str> {
+    if !raw.chars().any(|ch| chars.contains(&ch)) {
+        return Cow::Borrowed(raw);
     }
-    out.push_str(&host_for_uri(&entry.host));
+    let mut out = String::with_capacity(raw.len() * 3);
+    for ch in raw.chars() {
+        if chars.contains(&ch) {
+            let mut buf = [0u8; 4];
+            for byte in ch.encode_utf8(&mut buf).as_bytes() {
+                push_hex_escape(&mut out, *byte);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// The userinfo to emit for `entry`.
+///
+/// The structural characters are percent-encoded unconditionally, without
+/// asking where the entry came from. An entry parsed from a URI cannot carry
+/// them (the parser splits the fragment and the query off before the
+/// userinfo), so the encoding is a no-op there and the byte-exact round-trip
+/// holds; an entry whose fields were decoded on another path (a
+/// structured-format record rebuilt with a source line, or a merge of rows)
+/// cannot smuggle a raw `#` or `?` into the emitted line regardless of how
+/// it was built, instead of relying on the `raw_line` sentinel to tell the
+/// two apart.
+pub fn credential_for_output(entry: &ProxyEntry) -> Cow<'_, str> {
+    encode_structural(&entry.credential, &['#', '?'])
+}
+
+/// The host to emit for `entry`.
+///
+/// As with [`credential_for_output`] the structural characters are
+/// percent-encoded unconditionally: a URI-parsed host never carries one, so
+/// the encoding is a no-op on the stored spelling, while a decoded host is
+/// escaped into a line that re-parses (`#` truncates the line, `@` moves the
+/// userinfo boundary, `/` starts the path) and the IPv6 literal stays
+/// bracketed in the `host:port` context.
+pub fn host_for_output(entry: &ProxyEntry) -> Cow<'_, str> {
+    Cow::Owned(host_for_uri(&encode_structural(
+        &entry.host,
+        &['#', '?', '@', '/'],
+    )))
+}
+
+/// The `host:port[?query][#name]` tail of a URI-syntax line, shared by the
+/// generic serializer below and the ss one (whose head renders the base64
+/// credential itself): one body, so the two serializers cannot drift apart
+/// on the IPv6 bracketing or the empty-name spelling.
+pub fn emit_tail(entry: &ProxyEntry, out: &mut String) {
+    out.push_str(&host_for_output(entry));
     out.push(':');
     out.push_str(&entry.port.to_string());
     out.push_str(&entry.raw_path);
@@ -514,6 +672,23 @@ pub fn serialize_with_spec(spec: &UriSchemeSpec, entry: &ProxyEntry) -> String {
         out.push('#');
         out.push_str(&encode_fragment(&entry.name));
     }
+}
+
+/// Generic serializer for the `userinfo@host:port[?query][#name]` family.
+///
+/// The credential is emitted as stored (percent-encoded when the entry did
+/// not come from a URI, see [`credential_for_output`]) and parameter values
+/// keep their percent-encoding (only the characters that would break the
+/// query are escaped, see `encode_query_delimiters`); the name is
+/// re-encoded with [`encode_fragment`].
+pub fn serialize_with_spec(spec: &UriSchemeSpec, entry: &ProxyEntry) -> String {
+    let mut out = String::with_capacity(128);
+    out.push_str(spec.prefix);
+    if !entry.credential.is_empty() {
+        out.push_str(&credential_for_output(entry));
+        out.push('@');
+    }
+    emit_tail(entry, &mut out);
     out
 }
 
@@ -523,7 +698,7 @@ mod tests {
 
     #[test]
     fn splits_fragment_before_query() {
-        // The name may contain `?`; the query may not contain `#`.
+        // The name may contain `?`; the query may not contain `#`
         let parts = split_uri("uuid@host:443?a=b#name?with?marks").unwrap();
         assert_eq!(parts.fragment.as_deref(), Some("name?with?marks"));
         assert_eq!(parts.query_pairs.len(), 1);
@@ -540,7 +715,7 @@ mod tests {
 
     #[test]
     fn userinfo_split_at_last_at_sign() {
-        // base64 userinfo may contain `/`, the path split must not trigger.
+        // base64 userinfo may contain `/`, the path split must not trigger
         let parts = split_uri("YWVz/x@host:8388/").unwrap();
         assert_eq!(parts.userinfo.as_deref(), Some("YWVz/x"));
         assert_eq!(parts.host, "host");
@@ -555,10 +730,6 @@ mod tests {
         assert_eq!(port, 8443);
     }
 
-    /// The serializer must bracket an IPv6 literal in the `host:port`
-    /// context: the unbracketed `2001:db8::1:8443` is not a parseable
-    /// `host:port` at all, so the subscription output used to be broken for
-    /// every IPv6 proxy (regression fixed 2026-09-11).
     #[test]
     fn serializes_ipv6_host_bracketed_and_round_trips() {
         let entry = ProxyEntry {
@@ -571,13 +742,15 @@ mod tests {
                 key: "security".into(),
                 value: "tls".into(),
                 known: true,
+                bare: false,
             }],
             raw_path: String::new(),
             raw_line: String::new(),
+            canonical: None,
         };
         let out = serialize_with_spec(&VLESS_SPEC, &entry);
         assert!(out.contains("@[2001:db8::1]:8443"), "{out}");
-        // Bracketed input parses back to the same bare-literal host.
+        // Bracketed input parses back to the same bare-literal host
         let parsed =
             parse_with_spec(&VLESS_SPEC, out.strip_prefix("vless://").unwrap(), &out).unwrap();
         assert_eq!(parsed.host, "2001:db8::1");
@@ -586,12 +759,113 @@ mod tests {
         assert_eq!(parsed.name, "v6");
     }
 
+    /// A structured source (Clash YAML, sing-box JSON) carries decoded text:
+    /// a raw `#`, `?`, `@` or `/` in the host or the credential would
+    /// truncate the emitted line or move the userinfo boundary, and the
+    /// client would dial the wrong host.
+    #[test]
+    fn structural_characters_are_encoded_for_a_structured_entry() {
+        let entry = ProxyEntry {
+            scheme: Scheme::Vless,
+            name: "node".into(),
+            host: "ho#st?x@y/z".into(),
+            port: 443,
+            credential: "pa#ss?word".into(),
+            params: vec![Param {
+                key: "security".into(),
+                value: "tls".into(),
+                known: true,
+                bare: false,
+            }],
+            raw_path: String::new(),
+            raw_line: String::new(),
+            canonical: None,
+        };
+        let out = serialize_with_spec(&VLESS_SPEC, &entry);
+        assert_eq!(
+            out,
+            "vless://pa%23ss%3Fword@ho%23st%3Fx%40y%2Fz:443?security=tls#node"
+        );
+        // The emitted line stays parseable: the boundaries survive
+        let parsed =
+            parse_with_spec(&VLESS_SPEC, out.strip_prefix("vless://").unwrap(), &out).unwrap();
+        assert_eq!(parsed.port, 443);
+        assert_eq!(parsed.name, "node");
+        assert_eq!(parsed.params.len(), 1);
+        assert_eq!(parsed.credential, "pa%23ss%3Fword");
+        assert_eq!(parsed.host, "ho%23st%3Fx%40y%2Fz");
+    }
+
+    /// A URI-sourced entry is emitted byte-for-byte: the parser had already
+    /// split the structural characters apart, so there is nothing to encode.
+    #[test]
+    fn a_uri_sourced_entry_is_emitted_verbatim() {
+        let line = "vless://uuid@h.example.com:443?security=tls#name";
+        let parsed =
+            parse_with_spec(&VLESS_SPEC, line.strip_prefix("vless://").unwrap(), line).unwrap();
+        assert_eq!(serialize_with_spec(&VLESS_SPEC, &parsed), line);
+    }
+
+    /// The hybrid state (decoded text in a field of an entry that also
+    /// carries a source line) is not producible by the parsers, but it is
+    /// one assignment away on the public struct and reachable through a
+    /// cross-row merge; the emitted line must stay URI-safe regardless.
+    #[test]
+    fn a_structural_character_in_a_hybrid_entry_is_escaped_on_output() {
+        let entry = ProxyEntry {
+            scheme: Scheme::Trojan,
+            name: "node".into(),
+            host: "h.example".into(),
+            port: 443,
+            credential: "pa#ss".into(),
+            params: vec![],
+            raw_path: String::new(),
+            raw_line: "trojan://seed@h.example:443#node".into(),
+            canonical: None,
+        };
+        let line = serialize_with_spec(&TROJAN_SPEC, &entry);
+        assert_eq!(line, "trojan://pa%23ss@h.example:443#node", "{line}");
+        // The line parses again, with the userinfo boundary intact
+        let parsed =
+            parse_with_spec(&TROJAN_SPEC, line.strip_prefix("trojan://").unwrap(), &line).unwrap();
+        assert_eq!(parsed.credential, "pa%23ss");
+        assert_eq!(parsed.host, "h.example");
+        assert_eq!(parsed.port, 443);
+    }
+
+    /// Same hybrid state, `@` spelling: verbatim emission would move the
+    /// userinfo boundary and dial a different host.
+    #[test]
+    fn a_decoded_at_sign_in_a_hybrid_host_cannot_shift_the_userinfo_boundary() {
+        let entry = ProxyEntry {
+            scheme: Scheme::Trojan,
+            name: "node".into(),
+            host: "h@example".into(),
+            port: 443,
+            credential: "pw".into(),
+            params: vec![],
+            raw_path: String::new(),
+            raw_line: "trojan://seed@h.example:443#node".into(),
+            canonical: None,
+        };
+        let line = serialize_with_spec(&TROJAN_SPEC, &entry);
+        assert_eq!(line, "trojan://pw@h%40example:443#node", "{line}");
+        let parsed =
+            parse_with_spec(&TROJAN_SPEC, line.strip_prefix("trojan://").unwrap(), &line).unwrap();
+        assert_eq!(parsed.credential, "pw");
+        assert_eq!(parsed.host, "h%40example");
+        assert_eq!(parsed.port, 443);
+    }
+
     #[test]
     fn rejects_bad_ports() {
         assert!(parse_hostport("host:0x1f").is_err());
         assert!(parse_hostport("host:").is_err());
         assert!(parse_hostport("host").is_err());
         assert!(parse_hostport("").is_err());
+        // Port 0 is not a dialable endpoint: both host spellings drop it
+        assert!(parse_hostport("host:0").is_err());
+        assert!(parse_hostport("[2001:db8::1]:0").is_err());
     }
 
     #[test]
@@ -600,6 +874,24 @@ mod tests {
         assert_eq!(pairs.len(), 3);
         assert_eq!(pairs[0].value, "");
         assert_eq!(pairs[1].value, "none");
+    }
+
+    /// A bare key (`?k`) and an empty value (`?k=`) are different spellings;
+    /// serialization must reproduce each byte-for-byte instead of folding
+    /// both into `k=`.
+    #[test]
+    fn bare_keys_are_kept_bare() {
+        let pairs = parse_query("a&b=&c=1").unwrap();
+        assert!(pairs[0].bare);
+        assert!(!pairs[1].bare);
+        assert!(!pairs[2].bare);
+        assert_eq!(serialize_query(&pairs), "a&b=&c=1");
+
+        // The bare key survives a full entry round-trip too
+        let line = "vless://u@h.example.com:443?legacy#n";
+        let entry = parse_with_spec(&VLESS_SPEC, "u@h.example.com:443?legacy#n", line).unwrap();
+        assert!(entry.params[0].bare);
+        assert_eq!(serialize_with_spec(&VLESS_SPEC, &entry), line);
     }
 
     /// A 10 MiB line of `&` separators expanded into ~1 GB of `Param`s, a
@@ -613,7 +905,7 @@ mod tests {
         let err = parse_query(&too_many).unwrap_err();
         assert!(err.contains("over the"), "{err}");
 
-        // The whole line is skipped rather than silently shortened.
+        // The whole line is skipped rather than silently shortened
         let line = format!("vless://u@h.example.com:443?{too_many}");
         assert!(matches!(
             super::super::parse_line(&line),
@@ -629,25 +921,23 @@ mod tests {
         let huge = "x".repeat(MAX_PARAM_BYTES + 1);
         let err = parse_query(&format!("type={huge}")).unwrap_err();
         assert!(err.contains("over the"), "{err}");
-        // And the whole line is skipped, not stored truncated.
+        // And the whole line is skipped, not stored truncated
         let line = format!("vless://u@h.example.com:443?type={huge}");
         assert!(matches!(
             super::super::parse_line(&line),
             super::super::LineOutcome::Unrecognized
         ));
-        // Just under the cap passes.
         let ok = "x".repeat(MAX_PARAM_BYTES);
         assert!(parse_query(&format!("type={ok}")).is_ok());
     }
 
-    /// `raw_line` is persisted verbatim onto every stored row, so an
-    /// oversized line is a storage bomb: a 10 MiB single-line fetch
-    /// became ~20 MiB of SQLite data per row per refresh.
+    /// An oversized line is a storage bomb (`raw_line` is persisted
+    /// verbatim, see `MAX_LINE_BYTES`).
     #[test]
     fn oversized_line_is_skipped_entirely() {
         // One huge fragment keeps the line under the param-value cap but
-        // over the line cap, `parse_line` must drop it before anything is
-        // stored.
+        // over the line cap, so `parse_line` must drop it before anything
+        // is stored
         let name = "x".repeat(MAX_LINE_BYTES + 1);
         let line = format!("vless://u@h.example.com:443?security=reality#{name}");
         assert!(line.len() > MAX_LINE_BYTES);
@@ -656,7 +946,6 @@ mod tests {
             super::super::LineOutcome::Unrecognized
         ));
 
-        // A normal-length line still parses.
         let ok = "vless://u@h.example.com:443?security=reality#node";
         assert!(matches!(
             super::super::parse_line(ok),
@@ -667,7 +956,6 @@ mod tests {
     #[test]
     fn percent_decode_is_lenient() {
         assert_eq!(percent_decode("%F0%9F%8C%90%20World"), "🌐 World");
-        // Invalid escapes and raw UTF-8 pass through unchanged.
         assert_eq!(percent_decode("50%off"), "50%off");
         assert_eq!(percent_decode("привет"), "привет");
     }
@@ -720,9 +1008,8 @@ mod tests {
     }
 
     /// A value the Clash/sing-box parsers contributed as decoded text can
-    /// carry a raw `&` or `#`. Emitted verbatim, `&` spawns a bogus extra
-    /// parameter and `#` swallows the proxy name (the fragment is everything
-    /// after the first `#`).
+    /// carry a raw `&` or `#`: emitted verbatim, `&` spawns a bogus extra
+    /// parameter and `#` swallows the proxy name.
     #[test]
     fn query_delimiters_in_values_do_not_corrupt_the_line() {
         let entry = ProxyEntry {
@@ -736,42 +1023,46 @@ mod tests {
                     key: "type".into(),
                     value: "ws".into(),
                     known: true,
+                    bare: false,
                 },
                 Param {
                     key: "path".into(),
                     value: "/search?q=1&host=evil".into(),
                     known: true,
+                    bare: false,
                 },
             ],
             raw_path: String::new(),
             raw_line: String::new(),
+            canonical: None,
         };
         let out = serialize_with_spec(&VLESS_SPEC, &entry);
         // `&` is escaped; the rest of the value is left as the producer
-        // wrote it (`?` and `=` are legal inside a query value).
+        // wrote it (`?` and `=` are legal inside a query value)
         assert_eq!(
             out,
             "vless://uuid@h.example.com:443?type=ws&path=/search?q=1%26host=evil#Name"
         );
-        // One `path` parameter, and the name is still `Name`.
+        // One `path` parameter, and the name is still `Name`
         let back =
             parse_with_spec(&VLESS_SPEC, out.strip_prefix("vless://").unwrap(), &out).unwrap();
         assert_eq!(back.params.len(), 2);
         assert_eq!(back.params[1].key, "path");
         assert_eq!(back.name, "Name");
         // The escaped value is what a client percent-decodes back to the
-        // original text.
+        // original text
         assert_eq!(
             percent_decode(&back.params[1].value),
             "/search?q=1&host=evil"
         );
 
-        // A `#` in a value used to make the name `b&path=…`.
+        // A `#` in a value would make the name `b&path=…`
         let hashed = ProxyEntry {
             params: vec![Param {
                 key: "type".into(),
                 value: "/a#b".into(),
                 known: true,
+                bare: false,
             }],
             ..entry
         };
@@ -794,55 +1085,70 @@ mod tests {
                 key: "path".into(),
                 value: "/a%2Fb%20c?d=1".into(),
                 known: true,
+                bare: false,
             },
             Param {
                 key: "host".into(),
                 value: "%.DE".into(),
                 known: true,
+                bare: false,
             },
             Param {
                 key: "raw".into(),
                 value: "50%off&тест".into(),
                 known: false,
+                bare: false,
             },
         ];
         assert_eq!(
             serialize_query(&params),
             "path=/a%2Fb%20c?d=1&host=%.DE&raw=50%off%26тест"
         );
+
+        // Space and the C0/DEL controls are not legal in a URI at all; they
+        // are the one thing that is always encoded
+        let controls = vec![Param {
+            key: "v".into(),
+            value: "a b\tc\u{7f}".into(),
+            known: true,
+            bare: false,
+        }];
+        assert_eq!(serialize_query(&controls), "v=a%20b%09c%7F");
     }
 
-    /// A raw `=` in a key used to shift the first-`=` split on re-parse:
-    /// `allowInsecure=x` came back as a *present* `allowInsecure` parameter.
+    /// A raw `=` in a key would shift the first-`=` split on re-parse:
+    /// `allowInsecure=x` came back as a present `allowInsecure` parameter.
     #[test]
     fn equals_sign_in_a_param_key_is_escaped() {
         let params = vec![Param {
             key: "allowInsecure=x".into(),
             value: "1".into(),
             known: false,
+            bare: false,
         }];
         let query = serialize_query(&params);
         assert_eq!(query, "allowInsecure%3Dx=1");
 
         // Round-trip is stable: the escaped key re-serializes to the same
-        // bytes, so no parameter is forged on the way out.
+        // bytes, so no parameter is forged on the way out
         let back = parse_query(&query).unwrap();
         assert_eq!(back[0].key, "allowInsecure%3Dx");
         assert_eq!(back[0].value, "1");
         assert_eq!(serialize_query(&back), query);
 
-        // A value keeps its raw `=`.
+        // A value keeps its raw `=`
         let value = vec![Param {
             key: "path".into(),
             value: "/a=b".into(),
             known: true,
+            bare: false,
         }];
         assert_eq!(serialize_query(&value), "path=/a=b");
         let back = parse_query("path=/a=b").unwrap();
         assert_eq!(back[0].key, "path");
         assert_eq!(back[0].value, "/a=b");
 
-        // End to end: the full line survives a re-parse unchanged.
+        // End to end: the full line survives a re-parse unchanged
         let entry = ProxyEntry {
             scheme: Scheme::Vless,
             name: "n".into(),
@@ -852,6 +1158,7 @@ mod tests {
             params,
             raw_path: String::new(),
             raw_line: String::new(),
+            canonical: None,
         };
         let out = serialize_with_spec(&VLESS_SPEC, &entry);
         let back =
@@ -859,9 +1166,7 @@ mod tests {
         assert_eq!(serialize_with_spec(&VLESS_SPEC, &back), out);
     }
 
-    /// A `snell://` line must round-trip: the psk is the userinfo, the
-    /// version/obfs travel as ordinary params, and serializing the parsed
-    /// entry must reproduce a line the parser accepts again.
+    /// The psk is the userinfo, the version/obfs travel as ordinary params.
     #[test]
     fn snell_line_round_trips() {
         let line = "snell://psk123@h.example.com:44046?version=4&obfs=http&obfs-host=bing.com#sn";
@@ -906,8 +1211,7 @@ mod tests {
         assert_eq!(back.param("sni"), Some("a.example.com"));
     }
 
-    /// Both schemes carry a secret, so a line without one is unusable and
-    /// must be rejected rather than stored as a credential-less proxy.
+    /// Both schemes carry a secret, so a credential-less line is unusable.
     #[test]
     fn snell_and_anytls_require_a_credential() {
         for (spec, rest) in [
@@ -921,5 +1225,8 @@ mod tests {
                 spec.prefix
             );
         }
+        // An `@` with nothing before it is an empty credential, not a
+        // missing one, and is rejected all the same
+        assert!(parse_with_spec(&SNELL_SPEC, "@h.example.com:44046", "").is_err());
     }
 }

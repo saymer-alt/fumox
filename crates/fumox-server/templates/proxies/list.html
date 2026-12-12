@@ -2,313 +2,382 @@
 
 {% block title %}{{ self.t("nav.proxies") }}{% endblock %}
 
+{#- One bulk operation of the cleanup/revive dialogs: the CSRF'd POST
+form, the title/description pair and the apply button. An operation
+that takes a control (the ASN input, the country select) passes it
+as the `call` block, with `has_controls` switching between the
+inline-controls row and a lone button; operations without controls
+pass an empty block. -#}
+{% macro op(action, apply_class, apply_label, apply_aria, title, desc, has_controls) %}
+<li>
+  <form method="post" action="{{ action }}">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="view" value="{{ view_query }}">
+    <div class="cleanup-op">
+      <div>
+        <strong>{{ title }}</strong>
+        <p class="muted small">{{ desc }}</p>
+      </div>
+      {% if has_controls %}
+      <div class="inline-controls">
+        {{ caller() }}
+        <button class="{{ apply_class }}" type="submit" aria-label="{{ apply_aria }}">{{ apply_label }}</button>
+      </div>
+      {% else %}
+      <button class="{{ apply_class }}" type="submit" aria-label="{{ apply_aria }}">{{ apply_label }}</button>
+      {% endif %}
+    </div>
+  </form>
+</li>
+{% endmacro %}
+
+{#- The control the ASN-based operations take. The value is
+alphanumeric (`normalize_asn` accepts `24940` and `AS24940`), so the
+placeholder shows both forms and no numeric keyboard is forced; the
+title carries the same hint (the op descriptions name the two forms
+too, a visible note here would say it twice). The input would
+otherwise have no accessible name at all (no label, no aria-label),
+so it announces itself with the ASN name; the op title beside it
+says which operation the field belongs to. -#}
+{% macro asn_controls() %}
+<input type="text" name="asn" placeholder="24940 / AS24940" autocomplete="off" aria-label="{{ self.t("ped.target_asn") }}" title="{{ self.t("px.asn_input_hint") }}">
+{% endmacro %}
+
+{#- The control the country-based operations take. The placeholder
+option is not a control name, so the select carries the country
+name as its accessible label. -#}
+{% macro country_controls() %}
+<select name="country" aria-label="{{ self.t("common.country") }}">
+  <option value="">{{ self.t("common.choose") }}</option>
+  {% for country in countries %}
+  <option value="{{ country }}">{{ country }}</option>
+  {% endfor %}
+</select>
+{% endmacro %}
+
 {% block content %}
 <div class="page-head">
   <h1>{{ self.t("nav.proxies") }} <span class="muted small">{{ self.t("common.total_prefix") }} {{ total }}</span></h1>
   <div class="row-actions">
-    <button class="btn" type="button" onclick="document.getElementById('revive-dialog').showModal()" aria-haspopup="dialog" aria-controls="revive-dialog">{{ self.t("px.revive_button") }}</button>
-    <button class="btn danger" type="button" onclick="document.getElementById('cleanup-dialog').showModal()" aria-haspopup="dialog" aria-controls="cleanup-dialog">{{ self.t("px.cleanup_button") }}</button>
-    <button class="btn danger" type="button" onclick="document.getElementById('purge-dialog').showModal()" aria-haspopup="dialog" aria-controls="purge-dialog">{{ self.t("px.purge_button") }}</button>
+    {% if detached_count > 0 %}
+    <span class="badge neutral" title="{{ self.t("px.detached_title") }}">{{ self.t("px.detached_label") }}: {{
+      detached_count }}</span>
+    {% endif %}
+    <button class="btn" type="button" data-dialog-open="revive-dialog" aria-haspopup="dialog"
+      aria-controls="revive-dialog">{{ self.t("px.revive_button") }}</button>
+    <button class="btn danger" type="button" data-dialog-open="cleanup-dialog" aria-haspopup="dialog"
+      aria-controls="cleanup-dialog">{{ self.t("px.cleanup_button") }}</button>
+    <button class="btn danger" type="button" data-dialog-open="purge-dialog" aria-haspopup="dialog"
+      aria-controls="purge-dialog">{{ self.t("px.purge_button") }}</button>
   </div>
 </div>
 
-<!-- Bulk cleanup: five separate plain POST forms in one dialog. Every
-     action here transitions rows into `removed` (a soft state); the
-     actual delete from the database stays the "purge removed" button
-     above. Keeping the two buttons apart makes a mistake reversible. -->
+{# Bulk cleanup: five separate plain POST forms in one dialog. Every
+action here transitions rows into `removed` (a soft state); the
+actual delete from the database stays the "purge removed" button
+above. Keeping the two buttons apart makes a mistake reversible. #}
 <dialog id="cleanup-dialog" aria-labelledby="cleanup-dialog-title">
-  <h2 id="cleanup-dialog-title">{{ self.t("px.cleanup_title") }}</h2>
+  <h2 id="cleanup-dialog-title" tabindex="-1">{{ self.t("px.cleanup_title") }}</h2>
   <p class="muted small">{{ self.t("px.cleanup_note") }}</p>
   <ul class="cleanup-ops">
-    <li>
-      <form method="post" action="/admin/proxies/quarantine-to-removed">
-        <input type="hidden" name="_csrf" value="{{ csrf }}">
-        <div class="cleanup-op">
-          <div>
-            <strong>{{ self.t("px.cleanup_quarantine_title") }}</strong>
-            <p class="muted small">{{ self.t("px.cleanup_quarantine_desc") }}</p>
-          </div>
-          <button class="btn danger small" type="submit" aria-label="{{ self.t("px.cleanup_apply_quarantine_aria") }}">{{ self.t("px.cleanup_apply") }}</button>
-        </div>
-      </form>
-    </li>
-    <li>
-      <form method="post" action="/admin/proxies/remove-alive-no-country">
-        <input type="hidden" name="_csrf" value="{{ csrf }}">
-        <div class="cleanup-op">
-          <div>
-            <strong>{{ self.t("px.cleanup_no_country_title") }}</strong>
-            <p class="muted small">{{ self.t("px.cleanup_no_country_desc") }}</p>
-          </div>
-          <button class="btn danger small" type="submit" aria-label="{{ self.t("px.cleanup_apply_no_country_aria") }}">{{ self.t("px.cleanup_apply") }}</button>
-        </div>
-      </form>
-    </li>
-    <li>
-      <form method="post" action="/admin/proxies/remove-alive-by-asn">
-        <input type="hidden" name="_csrf" value="{{ csrf }}">
-        <div class="cleanup-op">
-          <div>
-            <strong>{{ self.t("px.cleanup_asn_title") }}</strong>
-            <p class="muted small">{{ self.t("px.cleanup_asn_desc") }}</p>
-          </div>
-          <div class="inline-controls">
-            <input type="text" name="asn" placeholder="AS24940" inputmode="numeric" autocomplete="off">
-            <button class="btn danger small" type="submit" aria-label="{{ self.t("px.cleanup_apply_asn_aria") }}">{{ self.t("px.cleanup_apply") }}</button>
-          </div>
-        </div>
-      </form>
-    </li>
-    <li>
-      <form method="post" action="/admin/proxies/remove-alive-by-country">
-        <input type="hidden" name="_csrf" value="{{ csrf }}">
-        <div class="cleanup-op">
-          <div>
-            <strong>{{ self.t("px.cleanup_country_title") }}</strong>
-            <p class="muted small">{{ self.t("px.cleanup_country_desc") }}</p>
-          </div>
-          <div class="inline-controls">
-            <select name="country">
-              <option value="">{{ self.t("common.choose") }}</option>
-              {% for country in countries %}
-                <option value="{{ country }}">{{ country }}</option>
-              {% endfor %}
-            </select>
-            <button class="btn danger small" type="submit" aria-label="{{ self.t("px.cleanup_apply_country_aria") }}">{{ self.t("px.cleanup_apply") }}</button>
-          </div>
-        </div>
-      </form>
-    </li>
-    <li>
-      <form method="post" action="/admin/proxies/remove-unprobeable">
-        <input type="hidden" name="_csrf" value="{{ csrf }}">
-        <div class="cleanup-op">
-          <div>
-            <strong>{{ self.t("px.cleanup_unprobeable_title") }}</strong>
-            <p class="muted small">{{ self.t("px.cleanup_unprobeable_desc") }}</p>
-          </div>
-          <button class="btn danger small" type="submit" aria-label="{{ self.t("px.cleanup_apply_unprobeable_aria") }}">{{ self.t("px.cleanup_apply") }}</button>
-        </div>
-      </form>
-    </li>
+    {% call op("/admin/proxies/quarantine-to-removed", "btn danger small", self.t("px.cleanup_apply"),
+    self.t("px.cleanup_apply_quarantine_aria"), self.t("px.cleanup_quarantine_title"),
+    self.t("px.cleanup_quarantine_desc"), false) %}{% endcall %}
+    {% call op("/admin/proxies/remove-alive-no-country", "btn danger small", self.t("px.cleanup_apply"),
+    self.t("px.cleanup_apply_no_country_aria"), self.t("px.cleanup_no_country_title"),
+    self.t("px.cleanup_no_country_desc"), false) %}{% endcall %}
+    {% call op("/admin/proxies/remove-alive-by-asn", "btn danger small", self.t("px.cleanup_apply"),
+    self.t("px.cleanup_apply_asn_aria"), self.t("px.cleanup_asn_title"), self.t("px.cleanup_asn_desc"), true) %}
+    {{ asn_controls() }}
+    {% endcall %}
+    {% call op("/admin/proxies/remove-alive-by-country", "btn danger small", self.t("px.cleanup_apply"),
+    self.t("px.cleanup_apply_country_aria"), self.t("px.cleanup_country_title"), self.t("px.cleanup_country_desc"),
+    true) %}
+    {{ country_controls() }}
+    {% endcall %}
+    {% call op("/admin/proxies/remove-detached", "btn danger small", self.t("px.cleanup_apply"),
+    self.t("px.cleanup_apply_detached_aria"), self.t("px.cleanup_detached_title"),
+    self.t_named("px.cleanup_detached_desc", &[("count", detached_count.to_string())][..]), false) %}{% endcall %}
+    {% call op("/admin/proxies/remove-unprobeable", "btn danger small", self.t("px.cleanup_apply"),
+    self.t("px.cleanup_apply_unprobeable_aria"), self.t("px.cleanup_unprobeable_title"),
+    self.t("px.cleanup_unprobeable_desc"), false) %}{% endcall %}
   </ul>
   <div class="form-actions">
-    <button class="btn" type="button" onclick="this.closest('dialog').close()">{{ self.t("common.cancel") }}</button>
+    <button class="btn" type="button" data-dialog-close>{{ self.t("common.cancel") }}</button>
   </div>
 </dialog>
 
 <dialog id="purge-dialog" aria-labelledby="purge-dialog-title">
-  <h2 id="purge-dialog-title">{{ self.t("px.purge_button") }}</h2>
+  <h2 id="purge-dialog-title" tabindex="-1">{{ self.t("px.purge_button") }}</h2>
   <form method="post" action="/admin/proxies/purge-removed">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
-    <p class="muted small">{{ self.t("px.purge_count").replace("{}", &removed_count.to_string()) }}</p>
+    <input type="hidden" name="view" value="{{ view_query }}">
+    <p class="muted small">{{ self.t_named("px.purge_count", &[("count", removed_count.to_string())][..]) }}</p>
     <p>{{ self.t("px.purge_confirm") }}</p>
     <p class="muted small">{{ self.t("px.purge_note") }}</p>
     <div class="form-actions">
       <button class="btn danger" type="submit">{{ self.t("common.delete") }}</button>
-      <button class="btn" type="button" onclick="this.closest('dialog').close()">{{ self.t("common.cancel") }}</button>
+      <button class="btn" type="button" data-dialog-close>{{ self.t("common.cancel") }}</button>
     </div>
   </form>
 </dialog>
 
-<!-- Bulk revival: inverse of cleanup, every action here moves rows
-     back to `unknown`, not to `removed`. Revived ids are enqueued for
-     priority probing so the daemon picks them up on its next cycle
-     instead of waiting for the random sample. -->
+{# Bulk revival: inverse of cleanup, every action here moves rows
+back to `unknown`, not to `removed`. Revived ids are enqueued for
+priority probing so the daemon picks them up on its next cycle
+instead of waiting for the random sample. #}
 <dialog id="revive-dialog" aria-labelledby="revive-dialog-title">
-  <h2 id="revive-dialog-title">{{ self.t("px.revive_title") }}</h2>
+  <h2 id="revive-dialog-title" tabindex="-1">{{ self.t("px.revive_title") }}</h2>
   <p class="muted small">{{ self.t("px.revive_note") }}</p>
   <ul class="cleanup-ops">
-    <li>
-      <form method="post" action="/admin/proxies/revive-removed-by-country">
-        <input type="hidden" name="_csrf" value="{{ csrf }}">
-        <div class="cleanup-op">
-          <div>
-            <strong>{{ self.t("px.revive_country_title") }}</strong>
-            <p class="muted small">{{ self.t("px.revive_country_desc") }}</p>
-          </div>
-          <div class="inline-controls">
-            <select name="country">
-              <option value="">{{ self.t("common.choose") }}</option>
-              {% for country in countries %}
-                <option value="{{ country }}">{{ country }}</option>
-              {% endfor %}
-            </select>
-            <button class="btn small" type="submit" aria-label="{{ self.t("px.revive_apply_country_aria") }}">{{ self.t("px.revive_apply") }}</button>
-          </div>
-        </div>
-      </form>
-    </li>
-    <li>
-      <form method="post" action="/admin/proxies/revive-removed-by-asn">
-        <input type="hidden" name="_csrf" value="{{ csrf }}">
-        <div class="cleanup-op">
-          <div>
-            <strong>{{ self.t("px.revive_asn_title") }}</strong>
-            <p class="muted small">{{ self.t("px.revive_asn_desc") }}</p>
-          </div>
-          <div class="inline-controls">
-            <input type="text" name="asn" placeholder="AS24940" inputmode="numeric" autocomplete="off">
-            <button class="btn small" type="submit" aria-label="{{ self.t("px.revive_apply_asn_aria") }}">{{ self.t("px.revive_apply") }}</button>
-          </div>
-        </div>
-      </form>
-    </li>
-    <li>
-      <form method="post" action="/admin/proxies/revive-removed-no-history">
-        <input type="hidden" name="_csrf" value="{{ csrf }}">
-        <div class="cleanup-op">
-          <div>
-            <strong>{{ self.t("px.revive_no_history_title") }}</strong>
-            <p class="muted small">{{ self.t("px.revive_no_history_desc") }}</p>
-          </div>
-          <button class="btn small" type="submit" aria-label="{{ self.t("px.revive_apply_no_history_aria") }}">{{ self.t("px.revive_apply") }}</button>
-        </div>
-      </form>
-    </li>
-    <li>
-      <form method="post" action="/admin/proxies/revive-quarantine">
-        <input type="hidden" name="_csrf" value="{{ csrf }}">
-        <div class="cleanup-op">
-          <div>
-            <strong>{{ self.t("px.revive_quarantine_title") }}</strong>
-            <p class="muted small">{{ self.t("px.revive_quarantine_desc") }}</p>
-          </div>
-          <button class="btn small" type="submit" aria-label="{{ self.t("px.revive_apply_quarantine_aria") }}">{{ self.t("px.revive_apply") }}</button>
-        </div>
-      </form>
-    </li>
+    {% call op("/admin/proxies/revive-removed-by-country", "btn small", self.t("px.revive_apply"),
+    self.t("px.revive_apply_country_aria"), self.t("px.revive_country_title"), self.t("px.revive_country_desc"), true)
+    %}
+    {{ country_controls() }}
+    {% endcall %}
+    {% call op("/admin/proxies/revive-removed-by-asn", "btn small", self.t("px.revive_apply"),
+    self.t("px.revive_apply_asn_aria"), self.t("px.revive_asn_title"), self.t("px.revive_asn_desc"), true) %}
+    {{ asn_controls() }}
+    {% endcall %}
+    {% call op("/admin/proxies/revive-removed-never-checked", "btn small", self.t("px.revive_apply"),
+    self.t("px.revive_apply_no_history_aria"), self.t("px.revive_never_checked_title"),
+    self.t("px.revive_never_checked_desc"), false) %}{% endcall %}
+    {% call op("/admin/proxies/revive-quarantine", "btn small", self.t("px.revive_apply"),
+    self.t("px.revive_apply_quarantine_aria"), self.t("px.revive_quarantine_title"),
+    self.t("px.revive_quarantine_desc"), false) %}{% endcall %}
   </ul>
   <div class="form-actions">
-    <button class="btn" type="button" onclick="this.closest('dialog').close()">{{ self.t("common.cancel") }}</button>
+    <button class="btn" type="button" data-dialog-close>{{ self.t("common.cancel") }}</button>
   </div>
 </dialog>
 
-<form class="filters panel" method="get" action="/admin/proxies">
+<form class="filters filters-grid panel" method="get" action="/admin/proxies">
   <fieldset class="field">
     <legend>{{ self.t("common.status") }}</legend>
     {% for (status, checked) in all_statuses %}
-      <span class="check-row">
-        <input type="checkbox" name="status" value="{{ status }}" id="st-{{ status }}" {% if checked %}checked{% endif %}>
-        <label for="st-{{ status }}">
-          {% if status.as_str() == "alive" %}{{ self.t("common.status_alive") }}
-          {% else if status.as_str() == "ready" %}{{ self.t("common.status_ready") }}
-          {% else if status.as_str() == "quarantine" %}{{ self.t("common.status_quarantine") }}
-          {% else if status.as_str() == "removed" %}{{ self.t("common.status_removed") }}
-          {% else %}{{ self.t("common.status_unknown") }}{% endif %}
-        </label>
-      </span>
+    <span class="check-row">
+      <input type="checkbox" name="status" value="{{ status }}" id="st-{{ status }}" {% if checked %}checked{% endif %}>
+      <label for="st-{{ status }}" class="badge filter-status {{ status.as_str() }}">
+        {% if status.as_str() == "alive" %}{{ self.t("common.status_alive") }}
+        {% else if status.as_str() == "ready" %}{{ self.t("common.status_ready") }}
+        {% else if status.as_str() == "quarantine" %}{{ self.t("common.status_quarantine") }}
+        {% else if status.as_str() == "removed" %}{{ self.t("common.status_removed") }}
+        {% else %}{{ self.t("common.status_unknown") }}{% endif %}
+      </label>
+    </span>
     {% endfor %}
   </fieldset>
-  <div class="field">
-    <label for="px-scheme">{{ self.t("common.protocol") }}</label>
-    <select id="px-scheme" name="scheme">
-      <option value="">{{ self.t("common.all") }}</option>
-      {% for (scheme, selected) in all_schemes %}
+  {# The pickers line up two rows beside the status column (see the
+  .filters-grid rules in app.css): a flat flex row of nine controls
+  wraps into ragged orphans. #}
+  <div class="filter-grid">
+    <div class="field">
+      <label for="px-scheme">{{ self.t("common.protocol") }}</label>
+      <select id="px-scheme" name="scheme">
+        <option value="">{{ self.t("common.all") }}</option>
+        {% for (scheme, selected) in all_schemes %}
         <option value="{{ scheme }}" {% if selected %}selected{% endif %}>{{ scheme }}</option>
-      {% endfor %}
-    </select>
-  </div>
-  <div class="field">
-    <label for="px-country">{{ self.t("common.country") }}</label>
-    <select id="px-country" name="country">
-      <option value="">{{ self.t("common.all") }}</option>
-      {% for country in countries %}
+        {% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label for="px-country">{{ self.t("common.country") }}</label>
+      <select id="px-country" name="country">
+        <option value="">{{ self.t("common.all") }}</option>
+        {% for country in countries %}
         <option value="{{ country }}" {% if self.country_selected(country) %}selected{% endif %}>{{ country }}</option>
-      {% endfor %}
-    </select>
-  </div>
-  <div class="field">
-    <label for="px-source">{{ self.t("common.source") }}</label>
-    <select id="px-source" name="source">
-      <option value="">{{ self.t("common.all") }}</option>
-      {% for (id, name, _) in sources %}
+        {% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label for="px-source">{{ self.t("common.source") }}</label>
+      <select id="px-source" name="source">
+        <option value="">{{ self.t("common.all") }}</option>
+        {% for (id, name, _) in sources %}
         <option value="{{ id }}" {% if self.source_selected(id) %}selected{% endif %}>{{ name }}</option>
-      {% endfor %}
-    </select>
-  </div>
-  <div class="field">
-    <label for="px-coverage">{{ self.t("px.checks_label") }}</label>
-    <select id="px-coverage" name="coverage">
-      <option value="">{{ self.t("common.all") }}</option>
-      <option value="none" {% if self.coverage_selected("none") %}selected{% endif %}>{{ self.t("px.checks_none") }}</option>
-      <option value="t1_only" {% if self.coverage_selected("t1_only") %}selected{% endif %}>{{ self.t("px.checks_t1_only") }}</option>
-      <option value="t2_only" {% if self.coverage_selected("t2_only") %}selected{% endif %}>{{ self.t("px.checks_t2_only") }}</option>
-      <option value="both" {% if self.coverage_selected("both") %}selected{% endif %}>{{ self.t("px.checks_both") }}</option>
-    </select>
-  </div>
-  <div class="field">
-    <label for="px-q">{{ self.t("common.search") }}</label>
-    <input type="text" id="px-q" name="q" value="{{ f_q }}" placeholder="{{ self.t("px.search_placeholder") }}">
-  </div>
-  <div class="field">
-    <label for="px-sort">{{ self.t("px.sort_label") }}</label>
-    <select id="px-sort" name="sort">
-      <option value="updated" {% if f_sort == "updated" %}selected{% endif %}>{{ self.t("px.sort_updated") }}</option>
-      <option value="latency" {% if f_sort == "latency" %}selected{% endif %}>{{ self.t("px.sort_latency") }}</option>
-      <option value="name" {% if f_sort == "name" %}selected{% endif %}>{{ self.t("px.sort_name") }}</option>
-    </select>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label for="px-coverage">{{ self.t("px.checks_label") }}</label>
+      <select id="px-coverage" name="coverage">
+        <option value="">{{ self.t("common.all") }}</option>
+        <option value="none" {% if self.coverage_selected("none") %}selected{% endif %}>{{ self.t("px.checks_none") }}
+        </option>
+        <option value="t1_only" {% if self.coverage_selected("t1_only") %}selected{% endif %}>{{
+          self.t("px.checks_t1_only") }}</option>
+        <option value="t2_only" {% if self.coverage_selected("t2_only") %}selected{% endif %}>{{
+          self.t("px.checks_t2_only") }}</option>
+        <option value="both" {% if self.coverage_selected("both") %}selected{% endif %}>{{ self.t("px.checks_both") }}
+        </option>
+      </select>
+    </div>
+    {# Speed-measurement bucket: the same tolerance as the coverage one —
+    an empty value filters nothing. The pipeline's freshness threshold
+    lives there, this is only "has a number at all". #}
+    <div class="field">
+      <label for="px-speed">{{ self.t("px.speed_filter_label") }}</label>
+      <select id="px-speed" name="speed">
+        <option value="">{{ self.t("common.all") }}</option>
+        <option value="measured" {% if self.speed_selected("measured") %}selected{% endif %}>{{
+          self.t("px.speed_measured_only") }}</option>
+        <option value="unmeasured" {% if self.speed_selected("unmeasured") %}selected{% endif %}>{{
+          self.t("px.speed_unmeasured") }}</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="px-egress">{{ self.t("px.egress_country") }}</label>
+      <select id="px-egress" name="egress">
+        <option value="">{{ self.t("common.all") }}</option>
+        {% for country in egress_countries %}
+        <option value="{{ country }}" {% if self.egress_country_selected(country) %}selected{% endif %}>{{ country }}
+        </option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label for="px-sort">{{ self.t("px.sort_label") }}</label>
+      <select id="px-sort" name="sort">
+        <option value="updated" {% if f_sort=="updated" %}selected{% endif %}>{{ self.t("px.sort_updated") }}</option>
+        <option value="latency" {% if f_sort=="latency" %}selected{% endif %}>{{ self.t("px.sort_latency") }}</option>
+        <option value="speed" {% if f_sort=="speed" %}selected{% endif %}>{{ self.t("px.sort_speed") }}</option>
+        <option value="name" {% if f_sort=="name" %}selected{% endif %}>{{ self.t("px.sort_name") }}</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="px-q">{{ self.t("common.search") }}</label>
+      <input type="text" id="px-q" name="q" value="{{ f_q }}" placeholder="{{ self.t("px.search_placeholder") }}">
+    </div>
+    {#- The page size: it rides along with every filter change, so the
+    operator keeps the page size they picked. The page number does not
+    (a new filter starts at the first page). -#}
+    <div class="field">
+      <label for="px-per-page">{{ self.t("px.page_size_label") }}</label>
+      <select id="px-per-page" name="per_page">
+        {% for (size, selected) in page_sizes %}
+        <option value="{{ size }}" {% if selected %}selected{% endif %}>{{ size }}</option>
+        {% endfor %}
+      </select>
+    </div>
   </div>
   <button class="btn" type="submit">{{ self.t("common.apply") }}</button>
+  {#- One click back to the unfiltered list: the empty-state link below
+  only helps when nothing matched, this one works while rows are
+  still on the page. The page size survives, the filters do not. -#}
+  {% if self.filters_active() %}<a class="btn" href="/admin/proxies?per_page={{ per_page }}">{{
+    self.t("px.clear_filters") }}</a>{% endif %}
 </form>
 
 <div class="panel">
   {% if rows.is_empty() %}
-    <p class="muted">
-      {{ self.t("px.nothing_found") }}
-      {% if self.filters_active() %} <a href="/admin/proxies">{{ self.t("px.clear_filters") }}</a>{% endif %}
-    </p>
+  <p class="muted">
+    {{ self.t("px.nothing_found") }}
+    {% if self.filters_active() %} <a href="/admin/proxies?per_page={{ per_page }}">{{ self.t("px.clear_filters") }}</a>
+    {% else %}{{ self.t("px.empty_base_hint") }} <a href="/admin/sources/new">{{ self.t("src.add") }}</a>{% endif %}
+  </p>
   {% else %}
-    <div class="table-scroll">
-      <table class="data">
-        <thead>
-          <tr>
-            <th>{{ self.t("common.status") }}</th>
-            <th>{{ self.t("common.protocol") }}</th>
-            <th>{{ self.t("px.address") }}</th>
-            <th>{{ self.t("common.country") }}</th>
-            <th>{{ self.t("common.name") }}</th>
-            <th>{{ self.t("common.latency") }}</th>
-            <th>{{ self.t("px.checks_label") }}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for row in rows %}
-          <tr>
-            <td>
-              {% if row.status == "alive" %}<span class="badge alive">{{ self.t("common.status_alive") }}</span>
-              {% else if row.status == "ready" %}<span class="badge ready">{{ self.t("common.status_ready") }}</span>
-              {% else if row.status == "quarantine" %}<span class="badge quarantine">{{ self.t("common.status_quarantine") }}</span>
-              {% else if row.status == "removed" %}<span class="badge removed">{{ self.t("common.status_removed") }}</span>
-              {% else %}<span class="badge unknown">{{ self.t("common.status_unknown") }}</span>{% endif %}
-            </td>
-            <td class="mono small">
-              {{ row.scheme }}
-              {% if self.unprobeable(row.scheme) %}<span class="badge neutral" title="{{ self.t("px.unprobeable_title") }}">{{ self.t("px.unprobeable") }}</span>{% endif %}
-            </td>
-            <td class="mono small addr">{{ row.host }}:<wbr>{{ row.port }}</td>
-            <td class="small">{{ self.flag(row.geo_country) }}
-              {% match row.geo_country %}
-                {% when Some with (country) %}{{ country }}
-                {% when None %}<span class="muted">–</span>
-              {% endmatch %}
-            </td>
-            <td class="small truncate"><a href="/admin/proxies/{{ row.id }}">{{ self.short_name(&self.display_name(&row.name, &row.host, row.port)) }}</a></td>
-            <td class="num small">
-              {% match row.latency_ms %}
-                {% when Some with (ms) %}{{ ms }} {{ self.t("common.ms") }}
-                {% when None %}<span class="muted">–</span>
-              {% endmatch %}
-            </td>
-            <td class="small mono">{{ self.checks_cell(row) }}</td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    </div>
+  <div class="table-scroll">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>{{ self.t("common.status") }}</th>
+          <th>{{ self.t("common.protocol") }}</th>
+          <th>{{ self.t("px.address") }}</th>
+          <th>{{ self.t("common.country") }}</th>
+          <th title="{{ self.t("px.egress_hint") }}">{{ self.t("px.egress_label") }}</th>
+          <th>{{ self.t("common.name") }}</th>
+          <th>{{ self.t("common.latency") }}</th>
+          <th title="{{ self.t("px.speed_filter_label") }}">{{ self.t("px.speed") }}</th>
+          <th>{{ self.t("px.checks_label") }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+        <tr>
+          <td>
+            {% if row.status == "alive" %}<span class="badge alive status-icon" title="{{ self.t("common.status_alive") }}" aria-label="{{ self.t("common.status_alive") }}">🟢</span>
+            {% else if row.status == "ready" %}<span class="badge ready status-icon" title="{{ self.t("common.status_ready") }}" aria-label="{{ self.t("common.status_ready") }}">🟣</span>
+            {% else if row.status == "quarantine" %}<span class="badge quarantine status-icon" title="{{ self.t("common.status_quarantine") }}" aria-label="{{ self.t("common.status_quarantine") }}">🟠</span>
+            {% else if row.status == "removed" %}<span class="badge removed status-icon" title="{{ self.t("common.status_removed") }}" aria-label="{{ self.t("common.status_removed") }}">🔴</span>
+            {% else %}<span class="badge unknown status-icon" title="{{ self.t("common.status_unknown") }}"
+              aria-label="{{ self.t("common.status_unknown") }}">⚪</span>{% endif %}
+          </td>
+          <td class="mono small">
+            {{ row.scheme }}
+            {% if self.unprobeable(row.scheme) %}<span class="badge neutral" title="{{ self.t("px.unprobeable_title") }}">{{ self.t("px.unprobeable") }}</span>{% endif %}
+          </td>
+          <td class="mono small addr">{{ row.host }}:<wbr>{{ row.port }}</td>
+          <td class="small">{{ self.flag(row.geo_country) }}
+            {% match row.geo_country %}
+            {% when Some with (country) %}{{ country }}
+            {% when None %}<span class="muted">–</span>
+            {% endmatch %}
+          </td>
+          {#- Egress facts: the derived egress country with
+          the Cloudflare datacenter; `–` until the first trace and
+          the server backfill both wrote their facts. -#}
+          <td class="small egress">
+            {% if row.egress_country.is_some() || row.cf_colo.is_some() %}
+            {{ self.flag(row.egress_country) }}
+            {% match row.egress_country %}
+            {% when Some with (country) %}{{ country }}
+            {% when None %}<span class="muted">–</span>
+            {% endmatch %}
+            {% if let Some(colo) = row.cf_colo %}
+            <span class="muted mono" title="{{ self.t("px.cf_colo") }}">· {{ colo }}</span>
+            {% endif %}
+            {% else %}
+            <span class="muted">–</span>
+            {% endif %}
+          </td>
+          <td class="small truncate"><a href="/admin/proxies/{{ row.id }}">{{
+              self.short_name(&self.display_name(&row.name, &row.host, row.port)) }}</a>
+            {% if row.detached %}<span class="badge neutral" title="{{ self.t("px.detached_title") }}">{{
+              self.t("px.detached_label") }}</span>{% endif %}
+          </td>
+          <td class="num small">
+            {% match row.latency_ms %}
+            {% when Some with (ms) %}{{ ms }} {{ self.t("common.ms") }}
+            {% when None %}<span class="muted">–</span>
+            {% endmatch %}
+          </td>
+          <td class="num small">
+            {% match row.speed_mbps %}
+            {% when Some with (mbps) %}{{ self.speed_cell(mbps) }} {{ self.t("px.speed_unit") }}
+            {% when None %}<span class="muted">–</span>
+            {% endmatch %}
+          </td>
+          <td class="small mono">{{ self.checks_cell(row) }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
 
-    {% let page_base = "/admin/proxies" %}
-    {% include "_pagination.html" %}
+  {# Numbered pager: every link carries the page, the page size and the
+  filters of the current view, so the list stays filtered while it is
+  paged. The page on screen is text, not a link. #}
+  {% if pages > 1 %}
+  <nav class="pagination" aria-label="{{ self.t("px.pagination_label") }}">
+    <span class="muted small">{{ self.t_named("px.page_of", &[("n", page.to_string()), ("total",
+      pages.to_string())][..]) }}</span>
+    {% if let Some(link) = nav_prev %}<a class="page" href="{{ link }}" rel="prev" aria-label="{{
+      self.t("px.page_prev") }}">{{ self.t("px.page_prev") }}</a>{% endif %}
+    {% for entry in pager %}
+    {% match entry %}
+    {% when PagerEntry::Page with (number, link, current) %}
+    {% if current %}<span class="page current" aria-current="page" aria-label="{{
+      self.t_named("px.page_label", &[("n", number.to_string())][..]) }}">{{ number }}</span>
+    {% else %}<a class="page" href="{{ link }}" aria-label="{{
+      self.t_named("px.page_label", &[("n", number.to_string())][..]) }}">{{ number }}</a>{% endif %}
+    {% when PagerEntry::Gap %}
+    <span class="gap" aria-hidden="true">…</span>
+    {% endmatch %}
+    {% endfor %}
+    {% if let Some(link) = nav_next %}<a class="page" href="{{ link }}" rel="next" aria-label="{{
+      self.t("px.page_next") }}">{{ self.t("px.page_next") }}</a>{% endif %}
+  </nav>
   {% endif %}
 </div>
 {% endblock %}

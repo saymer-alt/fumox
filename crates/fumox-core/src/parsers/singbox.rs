@@ -21,6 +21,18 @@
 //! unsupported. Everything follows the log-and-skip principle: a bad
 //! outbound never fails the payload.
 //!
+//! Logging contract: the element loops never log per element — they count
+//! their skips and the caller emits one summary debug event per outbound,
+//! and [`parse_payload`] one warn for the whole payload. Every skip event
+//! names what the outbound declared: `kind` and `tag` when it identified
+//! itself (the `tag` field is omitted when the outbound carries no usable
+//! tag), and `error` when a concrete reason is known. Endpoint hosts and
+//! other address identifiers are never logged raw: they are feed-controlled
+//! strings, a control character in one must not reach the logs, and skips
+//! are identified by `tag` alone. The one case where nothing is known about
+//! the outbound (an element that is not a JSON object) carries only
+//! `error`.
+//!
 //! Fields are flattened onto the same parameter vocabulary the URI parsers
 //! use (`sni`, `fp`, `pbk`, `sid`, `alpn`, `path`, `host`, `serviceName`,
 //! `type`/`net`, …), so the pipeline, health checks and all three output
@@ -45,6 +57,14 @@ const NON_PROXY_TYPES: &[&str] = &[
     "loopback",
 ];
 
+/// Upper bound on the users processed per Xray endpoint.
+///
+/// Every user is a separate credential and therefore a separate entry with
+/// its own parameter set, so an endpoint carrying a million users turns a
+/// small payload into a million rows. The cap bounds the work per endpoint;
+/// the dropped users are counted as invalid.
+const MAX_USERS_PER_ENDPOINT: usize = 16;
+
 /// Result of parsing a sing-box / Xray JSON payload.
 #[derive(Debug, Default)]
 pub struct SingBoxParseResult {
@@ -53,6 +73,9 @@ pub struct SingBoxParseResult {
     pub unsupported: usize,
     /// Outbound objects missing required fields or over the parameter cap.
     pub invalid: usize,
+    /// Outbounds left out because the payload reached the entry cap, plus
+    /// the entries of the one outbound that crossed it.
+    pub skipped: usize,
 }
 
 /// Parse a full sing-box / Xray JSON payload: a root object with an
@@ -78,6 +101,17 @@ pub fn parse_payload(payload: &str) -> Result<SingBoxParseResult, String> {
     if !found {
         return Err("sing-box: no `outbounds` array".to_string());
     }
+    // One summary line for the whole payload: the element loops only count
+    // their skips, so this is where the truncation becomes visible
+    if result.unsupported > 0 || result.invalid > 0 {
+        tracing::warn!(
+            entries = result.entries.len(),
+            unsupported = result.unsupported,
+            invalid = result.invalid,
+            skipped = result.skipped,
+            "sing-box: payload parsed with skips"
+        );
+    }
     Ok(result)
 }
 
@@ -87,6 +121,12 @@ fn harvest(config: &Map<String, Value>, result: &mut SingBoxParseResult) -> bool
         return false;
     };
     for outbound in outbounds {
+        if result.entries.len() >= super::MAX_ENTRIES {
+            // Past the cap: the rest is counted instead of parsed, so the
+            // truncation shows
+            result.skipped += 1;
+            continue;
+        }
         parse_outbound(outbound, result);
     }
     true
@@ -94,16 +134,14 @@ fn harvest(config: &Map<String, Value>, result: &mut SingBoxParseResult) -> bool
 
 fn parse_outbound(outbound: &Value, result: &mut SingBoxParseResult) {
     let Some(map) = outbound.as_object() else {
-        result.invalid += 1;
+        // Nothing is known about this outbound, so the event carries only
+        // `error` (see the logging contract in the module docs)
+        reject_invalid("outbound is not a JSON object", result);
         return;
     };
-    // Dialect: sing-box spells the kind `type`, Xray spells it `protocol`.
-    let (kind_key, kind) = if let Some(kind) = map.get("type").and_then(Value::as_str) {
-        ("type", kind)
-    } else if let Some(kind) = map.get("protocol").and_then(Value::as_str) {
-        ("protocol", kind)
-    } else {
-        result.invalid += 1;
+    // Dialect: sing-box spells the kind `type`, Xray spells it `protocol`
+    let Some((kind_key, kind)) = outbound_kind(map) else {
+        reject_invalid("outbound without a `type`/`protocol`", result);
         return;
     };
     if NON_PROXY_TYPES.contains(&kind) {
@@ -114,38 +152,175 @@ fn parse_outbound(outbound: &Value, result: &mut SingBoxParseResult) {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let built = match (kind_key, kind) {
-        ("type", "vless") => native_vless(map, &name).map(vec1),
-        ("type", "vmess") => native_vmess(map, &name).map(vec1),
-        ("type", "trojan") => native_trojan(map, &name).map(vec1),
-        ("type", "shadowsocks") => native_ss(map, &name).map(vec1),
-        ("type", "hysteria2") => native_hysteria2(map, &name).map(vec1),
-        ("type", "socks" | "socks5") => native_socks(map, &name).map(vec1),
-        ("protocol", "vless") => xray_vless(map, &name),
-        ("protocol", "vmess") => xray_vmess(map, &name),
-        ("protocol", "trojan") => xray_trojan(map, &name),
-        ("protocol", "shadowsocks") => xray_ss(map, &name),
-        ("protocol", "socks") => xray_socks(map, &name),
-        _ => {
-            tracing::debug!(kind, "sing-box: proxy protocol without a representation");
-            result.unsupported += 1;
-            return;
-        }
+    let Some(built) = build_outbound(map, kind_key, kind, &name) else {
+        skip_unsupported(kind, &name, result);
+        return;
     };
     match built {
-        Ok(entries) => result.entries.extend(entries),
-        Err(message) => {
-            tracing::debug!(error = %message, "skipping malformed sing-box outbound");
-            result.invalid += 1;
-        }
+        Ok(built) => accept_outbound(built, kind, &name, result),
+        Err(message) => reject_outbound(kind, &name, &message, result),
     }
 }
 
-fn vec1(entry: ProxyEntry) -> Vec<ProxyEntry> {
-    vec![entry]
+/// Reject a malformed outbound: one debug event naming the concrete reason,
+/// one invalid count; a bad outbound never fails the payload.
+fn reject_invalid(message: &str, result: &mut SingBoxParseResult) {
+    tracing::debug!(error = message, "skipping malformed sing-box outbound");
+    result.invalid += 1;
 }
 
-// sing-box native dialect
+/// Count one recognized proxy protocol without a [`ProxyEntry`]
+/// representation, named by what it declared (`kind` and `tag`).
+fn skip_unsupported(kind: &str, name: &str, result: &mut SingBoxParseResult) {
+    tracing::debug!(
+        kind,
+        tag = skip_tag(name),
+        "sing-box: proxy protocol without a representation"
+    );
+    result.unsupported += 1;
+}
+
+/// Reject one outbound whose dialect builder failed, named by what it
+/// declared plus the concrete reason.
+fn reject_outbound(kind: &str, name: &str, message: &str, result: &mut SingBoxParseResult) {
+    tracing::debug!(
+        kind,
+        tag = skip_tag(name),
+        error = %message,
+        "skipping malformed sing-box outbound"
+    );
+    result.invalid += 1;
+}
+
+/// The dialect-spelled kind of an outbound: sing-box spells it `type`, Xray
+/// spells it `protocol`; `None` when the outbound declares neither.
+fn outbound_kind(map: &Map<String, Value>) -> Option<(&str, &str)> {
+    if let Some(kind) = map.get("type").and_then(Value::as_str) {
+        return Some(("type", kind));
+    }
+    map.get("protocol")
+        .and_then(Value::as_str)
+        .map(|kind| ("protocol", kind))
+}
+
+/// Dispatch one proxy outbound to its dialect builder; `None` for a
+/// protocol without a [`ProxyEntry`] representation.
+fn build_outbound(
+    map: &Map<String, Value>,
+    kind_key: &str,
+    kind: &str,
+    name: &str,
+) -> Option<Result<XrayOutbound, String>> {
+    // sing-box spells the SOCKS protocol version explicitly; only 5 has a
+    // URI representation, so any other version is unsupported (serializing
+    // it as socks5 would serve a socks4 node on a socks5 URI)
+    if kind_key == "type"
+        && matches!(kind, "socks" | "socks5")
+        && str_field(map, "version").is_some_and(|version| version != "5")
+    {
+        return None;
+    }
+    match (kind_key, kind) {
+        ("type", "vless") => Some(native_vless(map, name).map(vec1)),
+        ("type", "vmess") => Some(native_vmess(map, name).map(vec1)),
+        ("type", "trojan") => Some(native_trojan(map, name).map(vec1)),
+        ("type", "shadowsocks") => Some(native_ss(map, name).map(vec1)),
+        ("type", "hysteria2") => Some(native_hysteria2(map, name).map(vec1)),
+        ("type", "socks" | "socks5") => Some(native_socks(map, name).map(vec1)),
+        ("protocol", "vless") => Some(xray_vless(map, name)),
+        ("protocol", "vmess") => Some(xray_vmess(map, name)),
+        ("protocol", "trojan") => Some(xray_trojan(map, name)),
+        ("protocol", "shadowsocks") => Some(xray_ss(map, name)),
+        ("protocol", "socks") => Some(xray_socks(map, name)),
+        _ => None,
+    }
+}
+
+/// Store one successfully built outbound: summarize its skips in one event
+/// and append its entries under the entry cap.
+fn accept_outbound(built: XrayOutbound, kind: &str, name: &str, result: &mut SingBoxParseResult) {
+    // One summary event per outbound: the element loops count their
+    // skips instead of logging per element (the logging contract is
+    // in the module docs)
+    if built.skips.any() {
+        tracing::debug!(
+            kind,
+            tag = skip_tag(name),
+            no_endpoint = built.skips.no_endpoint,
+            no_credential = built.skips.no_credential,
+            rejected = built.skips.rejected,
+            dropped = built.skips.dropped,
+            "sing-box: outbound skipped elements"
+        );
+    }
+    // The outbound itself passed the cap check in `harvest`, but one
+    // outbound can carry more entries than the cap has slots left
+    // (an Xray endpoint list), so the per-entry bound is enforced
+    // here
+    for entry in built.entries {
+        if result.entries.len() >= super::MAX_ENTRIES {
+            result.skipped += 1;
+            continue;
+        }
+        result.entries.push(entry);
+    }
+    // The users dropped by the per-endpoint cap, and the non-object
+    // junk elements, are counted as invalid: they were recognized
+    // but not stored
+    result.invalid += built.skips.dropped;
+}
+
+/// The `tag` field of a skip event: `None` when the outbound carries no
+/// usable tag, which omits the field from the event (the logging contract
+/// is in the module docs).
+fn skip_tag(name: &str) -> Option<&str> {
+    (!name.is_empty()).then_some(name)
+}
+
+/// What one outbound produced: its entries plus its skip counters. The
+/// users/junk counted in `skips.dropped` become invalid; the rest of the
+/// counters is summarized in one event per outbound.
+struct XrayOutbound {
+    entries: Vec<ProxyEntry>,
+    skips: XraySkips,
+}
+
+/// Skip counters of one outbound. The element loops count instead of
+/// logging per element — an endpoint carrying a cap-sized user list would
+/// otherwise flood the log with one line per user (see the logging contract
+/// in the module docs).
+#[derive(Default)]
+struct XraySkips {
+    /// Endpoint elements without a usable address/port.
+    no_endpoint: usize,
+    /// Elements without their credential field (`id`/`password`/`method`).
+    no_credential: usize,
+    /// Elements whose entry `finish` rejected (line breaks, size caps).
+    rejected: usize,
+    /// Non-object elements dropped from the endpoint/user arrays plus the
+    /// users over the per-endpoint cap; counted as invalid.
+    dropped: usize,
+}
+
+impl XraySkips {
+    fn merge(&mut self, other: XraySkips) {
+        self.no_endpoint += other.no_endpoint;
+        self.no_credential += other.no_credential;
+        self.rejected += other.rejected;
+        self.dropped += other.dropped;
+    }
+
+    fn any(&self) -> bool {
+        self.no_endpoint + self.no_credential + self.rejected + self.dropped > 0
+    }
+}
+
+fn vec1(entry: ProxyEntry) -> XrayOutbound {
+    XrayOutbound {
+        entries: vec![entry],
+        skips: XraySkips::default(),
+    }
+}
 
 fn native_vless(map: &Map<String, Value>, name: &str) -> Result<ProxyEntry, String> {
     let (host, port) = native_endpoint(map)?;
@@ -155,7 +330,7 @@ fn native_vless(map: &Map<String, Value>, name: &str) -> Result<ProxyEntry, Stri
         push_param(&mut params, true, "flow", flow);
     }
     if let Some(tls) = map.get("tls").and_then(Value::as_object) {
-        native_tls_params(tls, Some(("security", "tls")), &mut params);
+        native_tls_params(tls, Some("security"), &mut params);
     }
     if let Some(transport) = map.get("transport").and_then(Value::as_object) {
         native_transport_params(transport, "type", &mut params);
@@ -182,7 +357,7 @@ fn native_vmess(map: &Map<String, Value>, name: &str) -> Result<ProxyEntry, Stri
     let credential = required_str(map, "uuid")?;
     let mut params = Vec::new();
     // vmess JSON spells the cipher `security` internally (`scy`) and TLS as
-    // `tls: "tls"`, same convention as the vmess URI parser.
+    // `tls: "tls"`, same convention as the vmess URI parser
     if let Some(scy) = str_field(map, "security") {
         push_param(&mut params, true, "scy", scy);
     }
@@ -190,7 +365,7 @@ fn native_vmess(map: &Map<String, Value>, name: &str) -> Result<ProxyEntry, Stri
         push_param(&mut params, true, "aid", json_to_param_value(aid));
     }
     if let Some(tls) = map.get("tls").and_then(Value::as_object) {
-        native_tls_params(tls, Some(("tls", "tls")), &mut params);
+        native_tls_params(tls, Some("tls"), &mut params);
     }
     if let Some(transport) = map.get("transport").and_then(Value::as_object) {
         native_transport_params(transport, "net", &mut params);
@@ -218,7 +393,7 @@ fn native_trojan(map: &Map<String, Value>, name: &str) -> Result<ProxyEntry, Str
     let credential = required_str(map, "password")?;
     let mut params = Vec::new();
     if let Some(tls) = map.get("tls").and_then(Value::as_object) {
-        native_tls_params(tls, Some(("security", "tls")), &mut params);
+        native_tls_params(tls, Some("security"), &mut params);
     }
     if let Some(transport) = map.get("transport").and_then(Value::as_object) {
         native_transport_params(transport, "type", &mut params);
@@ -242,10 +417,11 @@ fn native_trojan(map: &Map<String, Value>, name: &str) -> Result<ProxyEntry, Str
 fn native_ss(map: &Map<String, Value>, name: &str) -> Result<ProxyEntry, String> {
     let (host, port) = native_endpoint(map)?;
     let method = required_str(map, "method")?;
-    let password = str_field(map, "password").unwrap_or_default();
+    // A record without a password is invalid, not a no-auth proxy
+    let password = required_str(map, "password")?;
     let mut params = Vec::new();
     if let Some(plugin) = str_field(map, "plugin") {
-        // Reassembled into the SIP003 string form the pipeline carries.
+        // Reassembled into the SIP003 string form the pipeline carries
         let opts = str_field(map, "plugin_opts").unwrap_or_default();
         let value = if opts.is_empty() {
             plugin.to_string()
@@ -283,7 +459,7 @@ fn native_hysteria2(map: &Map<String, Value>, name: &str) -> Result<ProxyEntry, 
     let credential = required_str(map, "password")?;
     let mut params = Vec::new();
     if let Some(tls) = map.get("tls").and_then(Value::as_object) {
-        native_tls_params(tls, Some(("security", "tls")), &mut params);
+        native_tls_params(tls, Some("security"), &mut params);
     }
     if let Some(obfs) = map.get("obfs").and_then(Value::as_object) {
         if let Some(kind) = str_field(obfs, "type") {
@@ -321,16 +497,13 @@ fn native_socks(map: &Map<String, Value>, name: &str) -> Result<ProxyEntry, Stri
     let user = str_field(map, "username").unwrap_or_default();
     let password = str_field(map, "password").unwrap_or_default();
     let mut params = Vec::new();
-    if let Some(tls) = map.get("tls").and_then(Value::as_object)
-        && tls.get("enabled").and_then(Value::as_bool) == Some(true)
-    {
-        // The socks5 serializer rebuilds TLS from the bare `tls` toggle.
-        push_param(&mut params, true, "tls", "true");
-        if let Some(sni) = str_field(tls, "server_name") {
-            push_param(&mut params, true, "sni", sni);
-        }
-        if tls.get("insecure").and_then(Value::as_bool) == Some(true) {
-            push_param(&mut params, true, "insecure", "true");
+    if let Some(tls) = map.get("tls").and_then(Value::as_object) {
+        // The socks5 serializer rebuilds TLS from the bare `tls` toggle; the
+        // field mapping itself comes from the shared helper, so the TLS
+        // parameters of every native scheme have a single source
+        native_tls_params(tls, None, &mut params);
+        if tls.get("enabled").and_then(Value::as_bool) == Some(true) {
+            push_param(&mut params, true, "tls", "true");
         }
     }
     passthrough(
@@ -358,24 +531,27 @@ fn native_socks(map: &Map<String, Value>, name: &str) -> Result<ProxyEntry, Stri
 }
 
 /// Map the native `tls` object onto URI-style parameters. `security` is the
-/// (key, value) pair spelled for TLS-on: `security=tls` for the URI-family
-/// schemes, `tls=tls` for vmess JSON, nothing for socks.
-fn native_tls_params(
-    tls: &Map<String, Value>,
-    security: Option<(&str, &str)>,
-    params: &mut Vec<Param>,
-) {
+/// NAME of the key spelled for TLS-on: `security` for the URI-family
+/// schemes, `tls` for vmess JSON, nothing for socks.
+fn native_tls_params(tls: &Map<String, Value>, security: Option<&str>, params: &mut Vec<Param>) {
+    // The value the security key carries when TLS is on (`security=tls`,
+    // `tls=tls`)
+    const TLS_ON: &str = "tls";
     let enabled = tls.get("enabled").and_then(Value::as_bool).unwrap_or(false);
     let reality = tls.get("reality").and_then(Value::as_object);
-    let reality_key = reality.and_then(|r| str_field(r, "public_key")).is_some();
-    let reality_on = reality_key
-        || reality.is_some_and(|r| r.get("enabled").and_then(Value::as_bool) == Some(true));
+    // An explicit `enabled: false` switches REALITY off, public key or not
+    // Without the switch the legacy lenient mode applies: a public key means
+    // REALITY
+    let reality_on = reality.is_some_and(|r| match r.get("enabled").and_then(Value::as_bool) {
+        Some(enabled) => enabled,
+        None => str_field(r, "public_key").is_some(),
+    });
     if !enabled && !reality_on {
         return;
     }
     match security {
-        Some(("security", _)) if reality_on => push_param(params, true, "security", "reality"),
-        Some((key, value)) => push_param(params, true, key, value),
+        Some("security") if reality_on => push_param(params, true, "security", "reality"),
+        Some(key) => push_param(params, true, key, TLS_ON),
         None => {}
     }
     if reality_on && let Some(reality) = reality {
@@ -421,12 +597,25 @@ fn native_transport_params(
             if let Some(path) = str_field(transport, "path") {
                 push_param(params, true, "path", path);
             }
-            if let Some(host) = transport
-                .get("headers")
-                .and_then(Value::as_object)
-                .and_then(|headers| headers.get("Host").and_then(Value::as_str))
-            {
-                push_param(params, true, "host", host);
+            if let Some(headers) = transport.get("headers").and_then(Value::as_object) {
+                if let Some(host) = headers.get("Host").and_then(Value::as_str) {
+                    push_param(params, true, "host", host);
+                }
+                // Headers other than `Host` are part of the handshake
+                // identity a client has to replay; they pass through as
+                // `headers.<name>` parameters, like the other unmapped
+                // fields
+                for (key, value) in headers {
+                    if key.eq_ignore_ascii_case("host") || value.is_null() {
+                        continue;
+                    }
+                    push_param(
+                        params,
+                        false,
+                        &format!("headers.{key}"),
+                        json_to_param_value(value),
+                    );
+                }
             }
         }
         "httpupgrade" => {
@@ -453,7 +642,7 @@ fn native_transport_params(
         _ => {}
     }
     // Unmapped transport fields (`early_data_header_name`, `max_early_data`,
-    // xhttp `extra`, …) pass through under their sing-box names.
+    // xhttp `extra`, …) pass through under their sing-box names
     for (key, value) in transport {
         if CONSUMED.contains(&key.as_str()) || value.is_null() {
             continue;
@@ -462,174 +651,188 @@ fn native_transport_params(
     }
 }
 
-// Xray/v2ray-core ("vnext") dialect
-
-fn xray_vless(map: &Map<String, Value>, name: &str) -> Result<Vec<ProxyEntry>, String> {
+/// Shared skeleton of the Xray builders: iterate `settings.<field>`, hand
+/// every element to `per_element`, and apply the log-and-skip contract — a
+/// junk element costs only itself, and the outbound is rejected only when
+/// *no* element produced an entry: bailing out of the loop would throw away
+/// the entries already built and charge a single invalid for the whole
+/// outbound.
+fn xray_elements<F>(
+    map: &Map<String, Value>,
+    field: &str,
+    empty: &str,
+    mut per_element: F,
+) -> Result<XrayOutbound, String>
+where
+    F: FnMut(&Map<String, Value>) -> (Vec<ProxyEntry>, XraySkips),
+{
+    let (list, junk) = xray_settings_list(map, field)?;
     let mut entries = Vec::new();
-    let mut endpoints = 0usize;
-    for vnext in xray_settings_list(map, "vnext")? {
-        endpoints += 1;
+    let mut skips = XraySkips {
+        dropped: junk,
+        ..Default::default()
+    };
+    let mut elements = 0usize;
+    for element in list {
+        elements += 1;
+        let (built, element_skips) = per_element(element);
+        skips.merge(element_skips);
+        entries.extend(built);
+    }
+    if elements > 0 && entries.is_empty() {
+        return Err(empty.to_string());
+    }
+    Ok(XrayOutbound { entries, skips })
+}
+
+/// The `vnext` dialect of [`xray_elements`]: every element is an endpoint
+/// carrying a `users` list, one entry per user. vless and vmess differ only
+/// in their per-user fields and the stream/TLS spelling, so the endpoint
+/// and user scaffolding is shared; `per_user` contributes the user's own
+/// fields and `security` is the TLS-on spelling of the scheme (see
+/// [`xray_stream_params`]).
+fn xray_vnext_elements<F>(
+    map: &Map<String, Value>,
+    scheme: Scheme,
+    name: &str,
+    network_key: &str,
+    security: Option<&str>,
+    empty: &str,
+    per_user: F,
+) -> Result<XrayOutbound, String>
+where
+    F: Fn(&Map<String, Value>, &mut Vec<Param>),
+{
+    xray_elements(map, "vnext", empty, |vnext| {
         let Ok((host, port)) = xray_endpoint(vnext) else {
-            tracing::debug!("sing-box: xray vless vnext without an endpoint, skipped");
-            continue;
+            return (
+                Vec::new(),
+                XraySkips {
+                    no_endpoint: 1,
+                    ..Default::default()
+                },
+            );
         };
-        let mut built = 0usize;
-        for user in xray_users(vnext) {
+        let (users, dropped) = xray_users(vnext);
+        let mut entries = Vec::new();
+        let mut skips = XraySkips {
+            dropped,
+            ..Default::default()
+        };
+        for user in users {
             let Some(id) = str_field(user, "id") else {
-                tracing::debug!("sing-box: xray vless user without id, skipped");
+                skips.no_credential += 1;
                 continue;
             };
             let mut params = Vec::new();
-            if let Some(flow) = str_field(user, "flow") {
-                push_param(&mut params, true, "flow", flow);
-            }
-            if let Some(encryption) = str_field(user, "encryption")
-                && encryption != "none"
-            {
-                push_param(&mut params, true, "encryption", encryption);
-            }
+            per_user(user, &mut params);
             if let Some(stream) = map.get("streamSettings").and_then(Value::as_object) {
-                xray_stream_params(stream, "type", Some(("security", "tls")), &mut params);
+                xray_stream_params(stream, network_key, security, &mut params);
             }
             passthrough(map, XRAY_TOP_LEVEL_CONSUMED, &mut params);
             // `finish` rejects (among others) a credential carrying a line
             // break, which is this one user only; propagating it would
-            // discard the entries of every other endpoint.
-            match finish(
-                Scheme::Vless,
-                name,
-                host.clone(),
-                port,
-                id.to_string(),
-                params,
-            ) {
-                Ok(entry) => {
-                    entries.push(entry);
-                    built += 1;
-                }
-                Err(message) => {
-                    tracing::debug!(error = %message, "sing-box: xray vless user rejected, skipped")
-                }
+            // discard the entries of every other endpoint
+            match finish(scheme, name, host.clone(), port, id.to_string(), params) {
+                Ok(entry) => entries.push(entry),
+                Err(_) => skips.rejected += 1,
             }
         }
-        if built == 0 {
-            tracing::debug!(host = %host, "sing-box: xray vless vnext without a usable user");
-        }
-    }
-    // An endpoint that yielded nothing costs only itself, and the outbound
-    // is counted as invalid only when *no* endpoint produced an entry:
-    // bailing out of the loop used to throw away the entries already built
-    // and charge a single invalid for the whole outbound.
-    if endpoints > 0 && entries.is_empty() {
-        return Err("xray: vless vnext without a usable user".to_string());
-    }
-    Ok(entries)
+        (entries, skips)
+    })
 }
 
-fn xray_vmess(map: &Map<String, Value>, name: &str) -> Result<Vec<ProxyEntry>, String> {
-    let mut entries = Vec::new();
-    let mut endpoints = 0usize;
-    for vnext in xray_settings_list(map, "vnext")? {
-        endpoints += 1;
-        let Ok((host, port)) = xray_endpoint(vnext) else {
-            tracing::debug!("sing-box: xray vmess vnext without an endpoint, skipped");
-            continue;
-        };
-        let mut built = 0usize;
-        for user in xray_users(vnext) {
-            let Some(id) = str_field(user, "id") else {
-                tracing::debug!("sing-box: xray vmess user without id, skipped");
-                continue;
-            };
-            let mut params = Vec::new();
-            if let Some(scy) = str_field(user, "security") {
-                push_param(&mut params, true, "scy", scy);
-            }
-            if let Some(aid) = user.get("alterId") {
-                push_param(&mut params, true, "aid", json_to_param_value(aid));
+fn xray_vless(map: &Map<String, Value>, name: &str) -> Result<XrayOutbound, String> {
+    xray_vnext_elements(
+        map,
+        Scheme::Vless,
+        name,
+        "type",
+        Some("security"),
+        "xray: vless vnext without a usable user",
+        |user, params| {
+            if let Some(flow) = str_field(user, "flow") {
+                push_param(params, true, "flow", flow);
             }
             if let Some(encryption) = str_field(user, "encryption")
                 && encryption != "none"
             {
-                push_param(&mut params, true, "encryption", encryption);
+                push_param(params, true, "encryption", encryption);
             }
+        },
+    )
+}
+
+fn xray_vmess(map: &Map<String, Value>, name: &str) -> Result<XrayOutbound, String> {
+    // vmess JSON spells TLS as `tls: "tls"`
+    xray_vnext_elements(
+        map,
+        Scheme::Vmess,
+        name,
+        "net",
+        Some("tls"),
+        "xray: vmess vnext without a usable user",
+        |user, params| {
+            if let Some(scy) = str_field(user, "security") {
+                push_param(params, true, "scy", scy);
+            }
+            if let Some(aid) = user.get("alterId") {
+                push_param(params, true, "aid", json_to_param_value(aid));
+            }
+            if let Some(encryption) = str_field(user, "encryption")
+                && encryption != "none"
+            {
+                push_param(params, true, "encryption", encryption);
+            }
+        },
+    )
+}
+
+fn xray_trojan(map: &Map<String, Value>, name: &str) -> Result<XrayOutbound, String> {
+    xray_elements(
+        map,
+        "servers",
+        "xray: trojan server without a usable endpoint",
+        |server| {
+            let mut skips = XraySkips::default();
+            // A malformed element costs only itself (log-and-skip); the
+            // `?` used to end the whole loop and discard the entries
+            // already built for the elements before it
+            let (host, port) = match xray_endpoint(server) {
+                Ok(endpoint) => endpoint,
+                Err(_) => {
+                    skips.no_endpoint += 1;
+                    return (Vec::new(), skips);
+                }
+            };
+            let Some(credential) = str_field(server, "password") else {
+                skips.no_credential += 1;
+                return (Vec::new(), skips);
+            };
+            let mut params = Vec::new();
             if let Some(stream) = map.get("streamSettings").and_then(Value::as_object) {
-                // vmess JSON spells TLS as `tls: "tls"`.
-                xray_stream_params(stream, "net", Some(("tls", "tls")), &mut params);
+                xray_stream_params(stream, "type", Some("security"), &mut params);
             }
             passthrough(map, XRAY_TOP_LEVEL_CONSUMED, &mut params);
             match finish(
-                Scheme::Vmess,
+                Scheme::Trojan,
                 name,
-                host.clone(),
+                host,
                 port,
-                id.to_string(),
+                credential.to_string(),
                 params,
             ) {
-                Ok(entry) => {
-                    entries.push(entry);
-                    built += 1;
-                }
-                Err(message) => {
-                    tracing::debug!(error = %message, "sing-box: xray vmess user rejected, skipped")
+                Ok(entry) => (vec![entry], skips),
+                Err(_) => {
+                    skips.rejected += 1;
+                    (Vec::new(), skips)
                 }
             }
-        }
-        if built == 0 {
-            tracing::debug!(host = %host, "sing-box: xray vmess vnext without a usable user");
-        }
-    }
-    if endpoints > 0 && entries.is_empty() {
-        return Err("xray: vmess vnext without a usable user".to_string());
-    }
-    Ok(entries)
+        },
+    )
 }
 
-fn xray_trojan(map: &Map<String, Value>, name: &str) -> Result<Vec<ProxyEntry>, String> {
-    let mut entries = Vec::new();
-    let mut servers = 0usize;
-    for server in xray_settings_list(map, "servers")? {
-        servers += 1;
-        // A malformed element costs only itself (log-and-skip); the
-        // `?` used to end the whole loop and discard the entries already
-        // built for the elements before it.
-        let (host, port) = match xray_endpoint(server) {
-            Ok(endpoint) => endpoint,
-            Err(message) => {
-                tracing::debug!(error = %message, "sing-box: xray trojan server without an endpoint, skipped");
-                continue;
-            }
-        };
-        let Some(credential) = str_field(server, "password") else {
-            tracing::debug!("sing-box: xray trojan server without password, skipped");
-            continue;
-        };
-        let mut params = Vec::new();
-        if let Some(stream) = map.get("streamSettings").and_then(Value::as_object) {
-            xray_stream_params(stream, "type", Some(("security", "tls")), &mut params);
-        }
-        passthrough(map, XRAY_TOP_LEVEL_CONSUMED, &mut params);
-        match finish(
-            Scheme::Trojan,
-            name,
-            host,
-            port,
-            credential.to_string(),
-            params,
-        ) {
-            Ok(entry) => entries.push(entry),
-            Err(message) => {
-                tracing::debug!(error = %message, "sing-box: xray trojan server rejected, skipped")
-            }
-        }
-    }
-    if servers > 0 && entries.is_empty() {
-        return Err("xray: trojan server without a usable endpoint".to_string());
-    }
-    Ok(entries)
-}
-
-fn xray_ss(map: &Map<String, Value>, name: &str) -> Result<Vec<ProxyEntry>, String> {
+fn xray_ss(map: &Map<String, Value>, name: &str) -> Result<XrayOutbound, String> {
     let settings = map.get("settings").and_then(Value::as_object);
     let plugin = settings
         .and_then(|s| s.get("plugin"))
@@ -638,166 +841,208 @@ fn xray_ss(map: &Map<String, Value>, name: &str) -> Result<Vec<ProxyEntry>, Stri
         .and_then(|s| s.get("pluginOpts"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let mut entries = Vec::new();
-    let mut servers = 0usize;
-    for server in xray_settings_list(map, "servers")? {
-        servers += 1;
-        let (host, port) = match xray_endpoint(server) {
-            Ok(endpoint) => endpoint,
-            Err(message) => {
-                tracing::debug!(error = %message, "sing-box: xray shadowsocks server without an endpoint, skipped");
-                continue;
-            }
-        };
-        let Some(method) = str_field(server, "method") else {
-            tracing::debug!("sing-box: xray shadowsocks server without method, skipped");
-            continue;
-        };
-        let password = str_field(server, "password").unwrap_or_default();
-        let mut params = Vec::new();
-        if let Some(plugin) = plugin {
-            let value = if plugin_opts.is_empty() {
-                plugin.to_string()
-            } else {
-                format!("{plugin};{plugin_opts}")
+    xray_elements(
+        map,
+        "servers",
+        "xray: shadowsocks server without a usable endpoint",
+        |server| {
+            let mut skips = XraySkips::default();
+            let (host, port) = match xray_endpoint(server) {
+                Ok(endpoint) => endpoint,
+                Err(_) => {
+                    skips.no_endpoint += 1;
+                    return (Vec::new(), skips);
+                }
             };
-            push_param(&mut params, true, "plugin", value);
-        }
-        passthrough(map, XRAY_TOP_LEVEL_CONSUMED, &mut params);
-        match finish(
-            Scheme::Ss,
-            name,
-            host,
-            port,
-            format!("{method}:{password}"),
-            params,
-        ) {
-            Ok(entry) => entries.push(entry),
-            Err(message) => {
-                tracing::debug!(error = %message, "sing-box: xray shadowsocks server rejected, skipped")
-            }
-        }
-    }
-    if servers > 0 && entries.is_empty() {
-        return Err("xray: shadowsocks server without a usable endpoint".to_string());
-    }
-    Ok(entries)
-}
-
-fn xray_socks(map: &Map<String, Value>, name: &str) -> Result<Vec<ProxyEntry>, String> {
-    let mut entries = Vec::new();
-    let mut servers = 0usize;
-    for server in xray_settings_list(map, "servers")? {
-        servers += 1;
-        // Unlike the other dialects socks accepts an `addr` spelling too.
-        let (Some(host), Ok(port)) = (
-            str_field(server, "address").or_else(|| str_field(server, "addr")),
-            numeric_field(server, "port"),
-        ) else {
-            tracing::debug!("sing-box: xray socks server without an endpoint, skipped");
-            continue;
-        };
-        // A socks server without a `users` list is a no-auth proxy and still
-        // yields one entry; with a list, every user is a separate proxy.
-        let users: Vec<(String, String)> = xray_users(server)
-            .map(|user| {
-                (
-                    str_field(user, "user").unwrap_or_default().to_string(),
-                    str_field(user, "pass").unwrap_or_default().to_string(),
-                )
-            })
-            .collect();
-        let anonymous = users.is_empty();
-        let credentials = if anonymous {
-            vec![(String::new(), String::new())]
-        } else {
-            users
-        };
-        for (username, password) in credentials {
+            let Ok(method) = required_str(server, "method") else {
+                skips.no_credential += 1;
+                return (Vec::new(), skips);
+            };
+            // A server without a password is unusable, not a no-auth proxy
+            let Ok(password) = required_str(server, "password") else {
+                skips.no_credential += 1;
+                return (Vec::new(), skips);
+            };
             let mut params = Vec::new();
+            if let Some(plugin) = plugin {
+                let value = if plugin_opts.is_empty() {
+                    plugin.to_string()
+                } else {
+                    format!("{plugin};{plugin_opts}")
+                };
+                push_param(&mut params, true, "plugin", value);
+            }
             passthrough(map, XRAY_TOP_LEVEL_CONSUMED, &mut params);
             match finish(
-                Scheme::Socks5,
+                Scheme::Ss,
                 name,
-                host.to_string(),
+                host,
                 port,
-                format!("{username}:{password}"),
+                format!("{method}:{password}"),
                 params,
             ) {
-                Ok(entry) => entries.push(entry),
-                Err(message) => {
-                    tracing::debug!(error = %message, "sing-box: xray socks user rejected, skipped")
+                Ok(entry) => (vec![entry], skips),
+                Err(_) => {
+                    skips.rejected += 1;
+                    (Vec::new(), skips)
                 }
             }
-        }
-    }
-    if servers > 0 && entries.is_empty() {
-        return Err("xray: socks server without a usable endpoint".to_string());
-    }
-    Ok(entries)
+        },
+    )
+}
+
+fn xray_socks(map: &Map<String, Value>, name: &str) -> Result<XrayOutbound, String> {
+    xray_elements(
+        map,
+        "servers",
+        "xray: socks server without a usable endpoint",
+        |server| {
+            let mut skips = XraySkips::default();
+            // Unlike the other dialects socks accepts an `addr` spelling too
+            let (Some(host), Ok(port)) = (
+                str_field(server, "address").or_else(|| str_field(server, "addr")),
+                numeric_field(server, "port", "xray"),
+            ) else {
+                skips.no_endpoint += 1;
+                return (Vec::new(), skips);
+            };
+            // A socks server without a `users` list is a no-auth proxy and
+            // still yields one entry; with a list, every user is a separate
+            // proxy
+            let (users, dropped) = xray_users(server);
+            skips.dropped += dropped;
+            let users: Vec<(String, String)> = users
+                .into_iter()
+                .map(|user| {
+                    (
+                        str_field(user, "user").unwrap_or_default().to_string(),
+                        str_field(user, "pass").unwrap_or_default().to_string(),
+                    )
+                })
+                .collect();
+            let credentials = if users.is_empty() {
+                vec![(String::new(), String::new())]
+            } else {
+                users
+            };
+            let mut entries = Vec::new();
+            for (username, password) in credentials {
+                let mut params = Vec::new();
+                passthrough(map, XRAY_TOP_LEVEL_CONSUMED, &mut params);
+                match finish(
+                    Scheme::Socks5,
+                    name,
+                    host.to_string(),
+                    port,
+                    format!("{username}:{password}"),
+                    params,
+                ) {
+                    Ok(entry) => entries.push(entry),
+                    Err(_) => skips.rejected += 1,
+                }
+            }
+            (entries, skips)
+        },
+    )
 }
 
 /// The `users` array of one Xray endpoint (`vnext[i].users`,
-/// `servers[i].users`) as objects, skipping non-object elements.
+/// `servers[i].users`) as objects, with the number of elements dropped as
+/// non-object junk or over the per-endpoint cap; the caller counts every
+/// dropped element as invalid (see [`xray_elements`]).
 ///
 /// Every user is a distinct credential for the same endpoint, so each one
-/// becomes its own [`ProxyEntry`], the same treatment the sibling
-/// `vnext`/`servers` arrays already get, and the reason a multi-user
-/// outbound must not be collapsed to its first element. A junk element
-/// costs only itself (log-and-skip), not the credentials around it.
-fn xray_users(map: &Map<String, Value>) -> impl Iterator<Item = &Map<String, Value>> {
-    map.get("users")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_object)
+/// becomes its own [`ProxyEntry`] (the reason a multi-user outbound must
+/// not be collapsed to its first element), and a junk element costs only
+/// itself. At most [`MAX_USERS_PER_ENDPOINT`] users are processed, so one
+/// endpoint cannot turn a small payload into an unbounded number of rows.
+fn xray_users(map: &Map<String, Value>) -> XrayObjects<'_> {
+    let Some(list) = map.get("users").and_then(Value::as_array) else {
+        return (Vec::new(), 0);
+    };
+    let mut users: Vec<&Map<String, Value>> = list.iter().filter_map(Value::as_object).collect();
+    let mut dropped = list.len() - users.len();
+    if users.len() > MAX_USERS_PER_ENDPOINT {
+        let over = users.len() - MAX_USERS_PER_ENDPOINT;
+        tracing::warn!(
+            users = users.len(),
+            cap = MAX_USERS_PER_ENDPOINT,
+            dropped = over,
+            "sing-box: endpoint carries more users than the cap, the rest are dropped"
+        );
+        users.truncate(MAX_USERS_PER_ENDPOINT);
+        dropped += over;
+    }
+    (users, dropped)
 }
 
 /// Outbound keys consumed structurally by every Xray builder; `mux` is a
 /// client-side multiplexing knob, not proxy identity.
 const XRAY_TOP_LEVEL_CONSUMED: &[&str] = &["tag", "protocol", "settings", "streamSettings", "mux"];
 
-/// Iterate `settings.<field>` (an array of endpoint objects).
+/// The object elements of an endpoint/user array (`settings.vnext`,
+/// `settings.servers`, `users`), plus the number of elements dropped as
+/// junk or over the per-endpoint cap; the caller counts every dropped
+/// element as invalid.
+type XrayObjects<'a> = (Vec<&'a Map<String, Value>>, usize);
+
+/// Iterate `settings.<field>` (an array of endpoint objects). Non-object
+/// elements are junk: they cost their number in `result.invalid` and one
+/// line in the per-outbound summary event.
 fn xray_settings_list<'a>(
     map: &'a Map<String, Value>,
     field: &str,
-) -> Result<Vec<&'a Map<String, Value>>, String> {
+) -> Result<XrayObjects<'a>, String> {
     let list = map
         .get("settings")
         .and_then(Value::as_object)
         .and_then(|settings| settings.get(field))
         .and_then(Value::as_array)
         .ok_or_else(|| format!("xray: settings.{field} missing"))?;
-    Ok(list.iter().filter_map(Value::as_object).collect())
+    let junk = list.iter().filter(|v| v.as_object().is_none()).count();
+    Ok((list.iter().filter_map(Value::as_object).collect(), junk))
 }
 
+/// The endpoint of one Xray element: `address`/`port`.
 fn xray_endpoint(map: &Map<String, Value>) -> Result<(String, u16), String> {
-    let host = str_field(map, "address")
-        .ok_or("xray: missing `address`")?
-        .to_string();
-    let port = numeric_field(map, "port")?;
-    Ok((host, port))
+    endpoint_fields(map, "address", "port", "xray")
 }
 
 /// Map `streamSettings` onto parameters; `network_key` is `type` for the
-/// URI-family schemes, `net` for vmess. `security` is the TLS-on spelling
-/// for the scheme (see [`native_tls_params`]).
+/// URI-family schemes, `net` for vmess. `security` is the NAME of the key
+/// spelling TLS-on for the scheme (see [`native_tls_params`]).
 fn xray_stream_params(
     stream: &Map<String, Value>,
     network_key: &str,
-    security: Option<(&str, &str)>,
+    security: Option<&str>,
     params: &mut Vec<Param>,
 ) {
     let network = str_field(stream, "network").unwrap_or("tcp");
     // TCP is the implicit transport in every dialect; `type=tcp` is stored
-    // only when it carries HTTP obfuscation (see the `tcp` arm below).
-    if network != "tcp" {
+    // only when it carries HTTP obfuscation (see `xray_tcp_params`)
+    // Xray renamed `tcp` to `raw` in 1.8.24; it is the same transport
+    if network != "tcp" && network != "raw" {
         push_param(params, true, network_key, network);
     }
+    xray_security_params(stream, security, params);
+    xray_transport_params(stream, network, network_key, params);
+}
+
+/// Map the TLS half of `streamSettings`: the `security` spelling picks the
+/// `tlsSettings` or `realitySettings` block. `security` is the NAME of the
+/// key spelling TLS-on for the scheme.
+fn xray_security_params(
+    stream: &Map<String, Value>,
+    security: Option<&str>,
+    params: &mut Vec<Param>,
+) {
+    // The value the security key carries when TLS is on (`security=tls`,
+    // `tls=tls`)
+    const TLS_ON: &str = "tls";
     match str_field(stream, "security") {
         Some("tls") => {
-            if let Some((key, value)) = security {
-                push_param(params, true, key, value);
+            if let Some(key) = security {
+                push_param(params, true, key, TLS_ON);
             }
             if let Some(tls) = stream.get("tlsSettings").and_then(Value::as_object) {
                 if let Some(sni) = str_field(tls, "serverName") {
@@ -816,12 +1061,15 @@ fn xray_stream_params(
         }
         Some("reality") => {
             // REALITY is spelled through `security` in the URI family;
-            // vmess has no REALITY and keeps its `tls` spelling.
+            // vmess has no REALITY and keeps its `tls` spelling
             match security {
-                Some(("security", _)) => push_param(params, true, "security", "reality"),
-                Some((key, value)) => push_param(params, true, key, value),
+                Some("security") => push_param(params, true, "security", "reality"),
+                Some(key) => push_param(params, true, key, TLS_ON),
                 None => {}
             }
+            // `spiderX` is an Xray client-side crawler impersonation knob
+            // (like `sockopt`) with no proxy-identity meaning and is
+            // deliberately not read; the identity fields below are
             if let Some(reality) = stream.get("realitySettings").and_then(Value::as_object) {
                 if let Some(sni) = str_field(reality, "serverName") {
                     push_param(params, true, "sni", sni);
@@ -835,8 +1083,6 @@ fn xray_stream_params(
                 if let Some(sid) = str_field(reality, "shortId") {
                     push_param(params, true, "sid", sid);
                 }
-                // `spiderX` is an Xray client-side crawler impersonation
-                // knob (like `sockopt`) with no proxy-identity meaning.
                 if xray_truthy(reality, "allowInsecure") {
                     push_param(params, true, "insecure", "true");
                 }
@@ -844,13 +1090,149 @@ fn xray_stream_params(
         }
         _ => {}
     }
+}
+
+/// Map the transport half of `streamSettings` onto parameters: the settings
+/// block matching `network` (`wsSettings`, `grpcSettings`, …).
+fn xray_transport_params(
+    stream: &Map<String, Value>,
+    network: &str,
+    network_key: &str,
+    params: &mut Vec<Param>,
+) {
     match network {
-        "ws" => {
-            if let Some(ws) = stream.get("wsSettings").and_then(Value::as_object) {
-                if let Some(path) = str_field(ws, "path") {
+        "ws" => xray_ws_params(stream, params),
+        "grpc" => xray_grpc_params(stream, params),
+        "http" | "h2" => xray_http_params(stream, params),
+        "httpupgrade" => xray_httpupgrade_params(stream, params),
+        "xhttp" | "splithttp" => xray_xhttp_params(stream, params),
+        // The mKCP and QUIC transports have no URI spelling the clients
+        // understand, so their whole settings block passes through as one
+        // unknown parameter: nothing is lost, and a client that knows the
+        // transport can still read it
+        "kcp" | "quic" => {
+            let key = format!("{network}Settings");
+            if let Some(settings) = stream.get(&key) {
+                push_param(params, false, &key, json_to_param_value(settings));
+            }
+        }
+        "tcp" | "raw" => xray_tcp_params(stream, network, network_key, params),
+        _ => {}
+    }
+}
+
+fn xray_ws_params(stream: &Map<String, Value>, params: &mut Vec<Param>) {
+    if let Some(ws) = stream.get("wsSettings").and_then(Value::as_object) {
+        if let Some(path) = str_field(ws, "path") {
+            push_param(params, true, "path", path);
+        }
+        if let Some(headers) = ws.get("headers").and_then(Value::as_object) {
+            if let Some(host) = string_or_joined_array(headers.get("Host")) {
+                push_param(params, true, "host", host);
+            }
+            // Headers other than `Host` are part of the handshake
+            // identity a client has to replay; they pass through as
+            // `headers.<name>` parameters, like the other unmapped
+            // fields
+            for (key, value) in headers {
+                if key.eq_ignore_ascii_case("host") || value.is_null() {
+                    continue;
+                }
+                push_param(
+                    params,
+                    false,
+                    &format!("headers.{key}"),
+                    json_to_param_value(value),
+                );
+            }
+        }
+        passthrough_settings(params, ws, &["path", "headers"]);
+    }
+}
+
+fn xray_grpc_params(stream: &Map<String, Value>, params: &mut Vec<Param>) {
+    if let Some(grpc) = stream.get("grpcSettings").and_then(Value::as_object) {
+        if let Some(service) = str_field(grpc, "serviceName") {
+            push_param(params, true, "serviceName", service);
+        }
+        passthrough_settings(params, grpc, &["serviceName"]);
+    }
+}
+
+fn xray_http_params(stream: &Map<String, Value>, params: &mut Vec<Param>) {
+    if let Some(http) = stream.get("httpSettings").and_then(Value::as_object) {
+        if let Some(host) = string_or_joined_array(http.get("host")) {
+            push_param(params, true, "host", host);
+        }
+        if let Some(path) = str_field(http, "path") {
+            push_param(params, true, "path", path);
+        }
+        passthrough_settings(params, http, &["host", "path"]);
+    }
+}
+
+fn xray_httpupgrade_params(stream: &Map<String, Value>, params: &mut Vec<Param>) {
+    if let Some(upgrade) = stream.get("httpupgradeSettings").and_then(Value::as_object) {
+        if let Some(path) = str_field(upgrade, "path") {
+            push_param(params, true, "path", path);
+        }
+        if let Some(host) = str_field(upgrade, "host") {
+            push_param(params, true, "host", host);
+        }
+        passthrough_settings(params, upgrade, &["path", "host"]);
+    }
+}
+
+fn xray_xhttp_params(stream: &Map<String, Value>, params: &mut Vec<Param>) {
+    // Xray renamed the transport `splithttp` to `xhttp`; either
+    // settings key may spell the block
+    if let Some(xhttp) = stream
+        .get("xhttpSettings")
+        .or_else(|| stream.get("splithttpSettings"))
+        .and_then(Value::as_object)
+    {
+        if let Some(host) = str_field(xhttp, "host") {
+            push_param(params, true, "host", host);
+        }
+        if let Some(path) = str_field(xhttp, "path") {
+            push_param(params, true, "path", path);
+        }
+        if let Some(mode) = str_field(xhttp, "mode") {
+            push_param(params, true, "mode", mode);
+        }
+        if let Some(extra) = xhttp.get("extra") {
+            push_param(params, false, "extra", json_to_param_value(extra));
+        }
+        passthrough_settings(params, xhttp, &["host", "path", "mode", "extra"]);
+    }
+}
+
+/// The TCP transport: `type=tcp` is stored only when it carries HTTP
+/// obfuscation (`header.type: "http"`); plain TCP (`type: "none"` or
+/// absent) maps to no parameters at all. Xray's `raw` is the renamed TCP
+/// transport and carries the same block.
+fn xray_tcp_params(
+    stream: &Map<String, Value>,
+    network: &str,
+    network_key: &str,
+    params: &mut Vec<Param>,
+) {
+    let key = if network == "raw" {
+        "rawSettings"
+    } else {
+        "tcpSettings"
+    };
+    if let Some(settings) = stream.get(key).and_then(Value::as_object) {
+        if let Some(header) = settings.get("header").and_then(Value::as_object)
+            && str_field(header, "type") == Some("http")
+        {
+            push_param(params, true, network_key, "tcp");
+            push_param(params, true, "headertype", "http");
+            if let Some(request) = header.get("request").and_then(Value::as_object) {
+                if let Some(path) = string_or_joined_array(request.get("path")) {
                     push_param(params, true, "path", path);
                 }
-                if let Some(host) = ws
+                if let Some(host) = request
                     .get("headers")
                     .and_then(Value::as_object)
                     .and_then(|headers| string_or_joined_array(headers.get("Host")))
@@ -859,80 +1241,9 @@ fn xray_stream_params(
                 }
             }
         }
-        "grpc" => {
-            if let Some(grpc) = stream.get("grpcSettings").and_then(Value::as_object)
-                && let Some(service) = str_field(grpc, "serviceName")
-            {
-                push_param(params, true, "serviceName", service);
-            }
-        }
-        "http" | "h2" => {
-            if let Some(http) = stream.get("httpSettings").and_then(Value::as_object) {
-                if let Some(host) = string_or_joined_array(http.get("host")) {
-                    push_param(params, true, "host", host);
-                }
-                if let Some(path) = str_field(http, "path") {
-                    push_param(params, true, "path", path);
-                }
-            }
-        }
-        "httpupgrade" => {
-            if let Some(upgrade) = stream.get("httpupgradeSettings").and_then(Value::as_object) {
-                if let Some(path) = str_field(upgrade, "path") {
-                    push_param(params, true, "path", path);
-                }
-                if let Some(host) = str_field(upgrade, "host") {
-                    push_param(params, true, "host", host);
-                }
-            }
-        }
-        "xhttp" | "splithttp" => {
-            if let Some(xhttp) = stream.get("xhttpSettings").and_then(Value::as_object) {
-                if let Some(host) = str_field(xhttp, "host") {
-                    push_param(params, true, "host", host);
-                }
-                if let Some(path) = str_field(xhttp, "path") {
-                    push_param(params, true, "path", path);
-                }
-                if let Some(mode) = str_field(xhttp, "mode") {
-                    push_param(params, true, "mode", mode);
-                }
-                if let Some(extra) = xhttp.get("extra") {
-                    push_param(params, false, "extra", json_to_param_value(extra));
-                }
-            }
-        }
-        // TCP with HTTP obfuscation (`header.type: "http"`); plain TCP
-        // (`type: "none"` or absent) maps to no parameters at all.
-        "tcp" => {
-            if let Some(header) = stream
-                .get("tcpSettings")
-                .and_then(Value::as_object)
-                .and_then(|tcp| tcp.get("header"))
-                .and_then(Value::as_object)
-                && str_field(header, "type") == Some("http")
-            {
-                push_param(params, true, network_key, "tcp");
-                push_param(params, true, "headertype", "http");
-                if let Some(request) = header.get("request").and_then(Value::as_object) {
-                    if let Some(path) = string_or_joined_array(request.get("path")) {
-                        push_param(params, true, "path", path);
-                    }
-                    if let Some(host) = request
-                        .get("headers")
-                        .and_then(Value::as_object)
-                        .and_then(|headers| string_or_joined_array(headers.get("Host")))
-                    {
-                        push_param(params, true, "host", host);
-                    }
-                }
-            }
-        }
-        _ => {}
+        passthrough_settings(params, settings, &["header"]);
     }
 }
-
-// Shared helpers
 
 /// Client-side knobs that describe the local dialer, not the proxy; dropped
 /// rather than passed through to keep DB rows and URI output clean.
@@ -950,6 +1261,21 @@ fn passthrough(map: &Map<String, Value>, consumed: &[&str], params: &mut Vec<Par
     }
 }
 
+/// Keep the keys of a transport settings object the mapping did not consume.
+///
+/// A settings block carries transport identity (`maxEarlyData`,
+/// `earlyDataHeaderName`, `seed`, …); dropping the unused ones loses
+/// information, so they pass through under their original names as unknown
+/// parameters.
+fn passthrough_settings(params: &mut Vec<Param>, settings: &Map<String, Value>, consumed: &[&str]) {
+    for (key, value) in settings {
+        if consumed.contains(&key.as_str()) || value.is_null() {
+            continue;
+        }
+        push_param(params, false, key, json_to_param_value(value));
+    }
+}
+
 /// Assemble the final entry: reject line breaks (the URI serializers emit
 /// these fields verbatim) and enforce the parameter cap.
 fn finish(
@@ -960,49 +1286,84 @@ fn finish(
     credential: String,
     params: Vec<Param>,
 ) -> Result<ProxyEntry, String> {
+    let host = super::normalize_host(&host);
+    if host.is_empty() {
+        return Err("sing-box: empty server".to_string());
+    }
     super::reject_line_breaks("sing-box: server", &host)?;
     super::reject_line_breaks("sing-box: credential", &credential)?;
+    // The host, the credential and the name are stored verbatim on every
+    // row, so an oversized one is a storage bomb (the vector formats are
+    // not bounded as a whole the way a URI list is)
+    super::check_field_size("sing-box: server", &host)?;
+    super::check_field_size("sing-box: credential", &credential)?;
+    // A missing or non-string `tag` falls back to a `host:port` name (an
+    // IPv6 host bracketed, the shape a URI authority spells). The
+    // placeholder derives from the already-capped host, and
+    // `host_port_name` reserves headroom for the suffix it adds, so it
+    // cannot exceed the caps itself
+    let name = if name.is_empty() {
+        host_port_name(&host, port)
+    } else {
+        name.to_string()
+    };
+    super::check_field_size("sing-box: name", &name)?;
     // JSON strings may contain `\n`, and the URI serializers emit these
-    // fields verbatim (see `parsers::reject_line_breaks`).
+    // fields verbatim (see `parsers::reject_line_breaks`). The cheap check
+    // first keeps the per-param message allocation off the common path
     for param in &params {
-        super::reject_line_breaks(&format!("sing-box: field {:?}", param.key), &param.value)?;
-    }
-    if params.len() > super::uri::MAX_QUERY_PARAMS {
-        return Err(format!(
-            "sing-box: {} parameters, over the {} cap",
-            params.len(),
-            super::uri::MAX_QUERY_PARAMS
-        ));
-    }
-    // Field-size cap: sing-box params
-    // bypass `parse_query`, so the byte cap is enforced here.
-    for param in &params {
-        if param.key.len() > super::uri::MAX_PARAM_BYTES
-            || param.value.len() > super::uri::MAX_PARAM_BYTES
-        {
-            return Err(format!(
-                "sing-box: field over the {}-byte cap",
-                super::uri::MAX_PARAM_BYTES
-            ));
+        if param.value.contains(['\n', '\r']) {
+            super::reject_line_breaks(&format!("sing-box: field {:?}", param.key), &param.value)?;
         }
     }
-    Ok(ProxyEntry {
+    // sing-box params bypass `parse_query`, so the caps are enforced here
+    super::validate_params("sing-box", &params)?;
+    Ok(super::with_canonical_cache(ProxyEntry {
         scheme,
-        name: name.to_string(),
+        name,
         host,
         port,
         credential,
         params,
         raw_path: String::new(),
         raw_line: String::new(),
-    })
+        canonical: None,
+    }))
 }
 
+/// `host:port` with an IPv6 host bracketed: the name an outbound without a
+/// usable `tag` falls back to (see `finish`). The host comes in at up to the
+/// field-size cap, and the suffix this adds is at most 8 bytes (two brackets,
+/// a colon, five digits), so the host is cut with that headroom to keep the
+/// placeholder within the cap too — a tagless outbound must parse whenever
+/// the same outbound with a tag would.
+fn host_port_name(host: &str, port: u16) -> String {
+    const SUFFIX_HEADROOM: usize = 8;
+    let host = super::truncate_utf8(host, super::uri::MAX_PARAM_BYTES - SUFFIX_HEADROOM);
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// The endpoint of one sing-box native outbound: `server`/`server_port`.
 fn native_endpoint(map: &Map<String, Value>) -> Result<(String, u16), String> {
-    let host = str_field(map, "server")
-        .ok_or("sing-box: missing `server`")?
+    endpoint_fields(map, "server", "server_port", "sing-box")
+}
+
+/// The endpoint pair of an outbound/endpoint element; `dialect` prefixes
+/// the one message template shared by every endpoint error.
+fn endpoint_fields(
+    map: &Map<String, Value>,
+    host_key: &str,
+    port_key: &str,
+    dialect: &str,
+) -> Result<(String, u16), String> {
+    let host = str_field(map, host_key)
+        .ok_or_else(|| format!("{dialect}: missing field {host_key:?}"))?
         .to_string();
-    let port = numeric_field(map, "server_port")?;
+    let port = numeric_field(map, port_key, dialect)?;
     Ok((host, port))
 }
 
@@ -1015,6 +1376,7 @@ fn push_param(params: &mut Vec<Param>, known: bool, key: &str, value: impl Into<
         key: key.to_string(),
         value,
         known,
+        bare: false,
     });
 }
 
@@ -1030,17 +1392,12 @@ fn required_str(map: &Map<String, Value>, key: &str) -> Result<String, String> {
         .ok_or_else(|| format!("sing-box: missing field {key:?}"))
 }
 
-fn numeric_field(map: &Map<String, Value>, key: &str) -> Result<u16, String> {
+/// A JSON number or decimal-string port; `dialect` prefixes the message.
+fn numeric_field(map: &Map<String, Value>, key: &str, dialect: &str) -> Result<u16, String> {
     match map.get(key) {
-        Some(Value::Number(n)) => n
-            .as_u64()
-            .and_then(|v| u16::try_from(v).ok())
-            .ok_or_else(|| format!("sing-box: port out of range: {n}")),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<u16>()
-            .map_err(|_| format!("sing-box: invalid port string: {s:?}")),
-        _ => Err(format!("sing-box: missing field {key:?}")),
+        Some(Value::Number(n)) => super::port_from_number(n, dialect),
+        Some(Value::String(s)) => super::port_from_string(s, dialect),
+        _ => Err(format!("{dialect}: missing field {key:?}")),
     }
 }
 
@@ -1136,6 +1493,88 @@ mod tests {
         assert_same_proxy(&reparsed, back);
     }
 
+    /// Port 0 is not a dialable endpoint: the outbound is invalid in either
+    /// spelling, not stored with a port no client could connect to.
+    #[test]
+    fn a_zero_singbox_port_is_invalid() {
+        for port in [r#""server_port":0"#, r#""server_port":"0""#] {
+            let payload = format!(
+                r#"{{"outbounds":[{{"type":"trojan","tag":"t","server":"h",{port},"password":"p"}}]}}"#
+            );
+            let result = parse_payload(&payload).unwrap();
+            assert_eq!(result.entries.len(), 0, "{payload}");
+            assert_eq!(result.invalid, 1, "{payload}");
+        }
+    }
+
+    /// The float spelling a producer may emit (`443.0`) parses like the
+    /// integer one: the same rule vmess and Clash apply, so the same port
+    /// is accepted by every vector parser instead of only two of them.
+    #[test]
+    fn a_float_singbox_port_parses_like_the_integer_one() {
+        for port in [r#""server_port":443"#, r#""server_port":443.0"#] {
+            let payload = format!(
+                r#"{{"outbounds":[{{"type":"trojan","tag":"t","server":"h",{port},"password":"p"}}]}}"#
+            );
+            let result = parse_payload(&payload).unwrap();
+            assert_eq!(result.entries.len(), 1, "{payload}");
+            assert_eq!(result.entries[0].port, 443, "{payload}");
+        }
+    }
+
+    /// A payload with a pathological number of outbounds stops at the cap,
+    /// and the remainder is counted instead of parsed (the cap discipline
+    /// lives in the outbound loop, like in the Clash parser): a malformed
+    /// outbound past the cap reports `skipped`, not `invalid`, and a
+    /// multi-entry outbound past the cap counts once, not per entry.
+    #[test]
+    fn a_payload_with_too_many_outbounds_is_capped() {
+        let mut outbounds: Vec<String> = (0..crate::parsers::MAX_ENTRIES)
+            .map(|i| {
+                format!(
+                    r#"{{"type":"vless","tag":"n{i}","server":"h{i}.example.com","server_port":443,"uuid":"u{i}"}}"#
+                )
+            })
+            .collect();
+        outbounds.push(r#"{"type":"trojan"}"#.to_string());
+        outbounds.push(
+            r#"{"protocol":"vless","tag":"x","settings":{"vnext":[
+                {"address":"a.example.com","port":443,"users":[{"id":"u1"}]},
+                {"address":"b.example.com","port":443,"users":[{"id":"u2"}]}]}}"#
+                .to_string(),
+        );
+        let payload = format!(r#"{{"outbounds":[{}]}}"#, outbounds.join(","));
+        let result = parse_payload(&payload).unwrap();
+        assert_eq!(result.entries.len(), crate::parsers::MAX_ENTRIES);
+        assert_eq!(result.skipped, 2, "one per outbound past the cap");
+        assert_eq!(result.invalid, 0, "outbounds past the cap are not parsed");
+    }
+
+    /// The cap also holds within the one outbound that crosses it: it
+    /// carries more entries than the cap has slots left, so its over-cap
+    /// entries are dropped per entry and `entries` never exceeds the cap.
+    #[test]
+    fn an_outbound_crossing_the_cap_keeps_entries_within_it() {
+        let mut outbounds: Vec<String> = (0..crate::parsers::MAX_ENTRIES - 1)
+            .map(|i| {
+                format!(
+                    r#"{{"type":"vless","tag":"n{i}","server":"h{i}.example.com","server_port":443,"uuid":"u{i}"}}"#
+                )
+            })
+            .collect();
+        outbounds.push(
+            r#"{"protocol":"vless","tag":"x","settings":{"vnext":[
+                {"address":"a.example.com","port":443,"users":[{"id":"u1"}]},
+                {"address":"b.example.com","port":443,"users":[{"id":"u2"}]}]}}"#
+                .to_string(),
+        );
+        let payload = format!(r#"{{"outbounds":[{}]}}"#, outbounds.join(","));
+        let result = parse_payload(&payload).unwrap();
+        assert_eq!(result.entries.len(), crate::parsers::MAX_ENTRIES);
+        assert_eq!(result.skipped, 1, "the entry over the cap");
+        assert_eq!(result.invalid, 0);
+    }
+
     #[test]
     fn native_vless_reality_grpc() {
         let entry = parse_one(
@@ -1175,13 +1614,63 @@ mod tests {
         assert_eq!(entry.scheme, Scheme::Vmess);
         assert_eq!(entry.param("scy"), Some("aes-128-gcm"));
         assert_eq!(entry.param("aid"), Some("4"));
-        // vmess JSON spells TLS as `tls: "tls"`.
+        // vmess JSON spells TLS as `tls: "tls"`
         assert_eq!(entry.param("tls"), Some("tls"));
         assert_eq!(entry.param("sni"), Some("s.example.com"));
         assert_eq!(entry.param("net"), Some("ws"));
         assert_eq!(entry.param("path"), Some("/ws"));
         assert_eq!(entry.param("host"), Some("ws.example.com"));
         assert_output_round_trip(&entry);
+    }
+
+    /// Native `httpupgrade`: the path and the host are flat fields of the
+    /// transport block.
+    #[test]
+    fn the_native_httpupgrade_transport_maps_path_and_host() {
+        let entry = parse_one(
+            r#"{"outbounds":[{"type":"vless","tag":"u","server":"h.example.com","server_port":443,
+                "uuid":"u1",
+                "transport":{"type":"httpupgrade","path":"/up","host":"up.example.net"}}]}"#,
+        );
+        assert_eq!(entry.param("type"), Some("httpupgrade"));
+        assert_eq!(entry.param("path"), Some("/up"));
+        assert_eq!(entry.param("host"), Some("up.example.net"));
+        assert_output_round_trip(&entry);
+    }
+
+    /// Native `http`/`h2`: the `host` list flattens onto one comma-joined
+    /// parameter, the same shape a URI carries.
+    #[test]
+    fn the_native_http_transport_joins_the_host_array() {
+        let entry = parse_one(
+            r#"{"outbounds":[{"type":"vless","tag":"h","server":"h.example.com","server_port":443,
+                "uuid":"u1",
+                "transport":{"type":"http","host":["a.example.net","b.example.net"],
+                             "path":"/h2"}}]}"#,
+        );
+        assert_eq!(entry.param("type"), Some("http"));
+        assert_eq!(entry.param("host"), Some("a.example.net,b.example.net"));
+        assert_eq!(entry.param("path"), Some("/h2"));
+        assert_output_round_trip(&entry);
+    }
+
+    /// Xray plain TCP with HTTP obfuscation (`header.type: "http"`):
+    /// `type=tcp` is stored together with the `headertype`/path/host
+    /// spelling the URI vocabulary uses.
+    #[test]
+    fn the_tcp_transport_with_http_obfuscation_maps_the_header() {
+        let entry = parse_one(
+            r#"{"outbounds":[{"protocol":"vless","tag":"t",
+                "settings":{"vnext":[{"address":"h.example.com","port":443,
+                    "users":[{"id":"u1","encryption":"none"}]}]},
+                "streamSettings":{"network":"tcp","security":"none",
+                    "tcpSettings":{"header":{"type":"http",
+                        "request":{"path":["/tcp"],"headers":{"Host":["tcp.example.net"]}}}}}}]}"#,
+        );
+        assert_eq!(entry.param("type"), Some("tcp"));
+        assert_eq!(entry.param("headertype"), Some("http"));
+        assert_eq!(entry.param("path"), Some("/tcp"));
+        assert_eq!(entry.param("host"), Some("tcp.example.net"));
     }
 
     #[test]
@@ -1232,19 +1721,19 @@ mod tests {
                 "multiplex":{"enabled":true,"protocol":"h2mux"},
                 "packet_encoding":"packetaddr"}]}"#,
         );
-        // TLS off → no security parameter is invented.
+        // TLS off → no security parameter is invented
         assert_eq!(entry.param("security"), None);
         assert_eq!(entry.param("packet_encoding"), Some("packetaddr"));
         assert_eq!(
             entry.param("multiplex"),
             Some(r#"{"enabled":true,"protocol":"h2mux"}"#)
         );
-        // mux/sockopt are client-side and dropped.
-        let with_mux = parse_one(
+        // mux/sockopt are client-side and dropped
+        let with_sockopt = parse_one(
             r#"{"outbounds":[{"type":"trojan","tag":"t","server":"h.example.com","server_port":443,
                 "password":"p","sockopt":{"domainStrategy":"UseIP"}}]}"#,
         );
-        assert_eq!(with_mux.param("sockopt"), None);
+        assert_eq!(with_sockopt.param("sockopt"), None);
         assert_output_round_trip(&entry);
     }
 
@@ -1262,7 +1751,7 @@ mod tests {
                 {"tag":"blocked","protocol":"blackhole"}]}"#,
         )
         .unwrap();
-        // freedom/blackhole are not proxies: skipped, not counted.
+        // freedom/blackhole are not proxies: skipped, not counted
         assert_eq!(entries.entries.len(), 1);
         assert_eq!(entries.unsupported, 0);
         assert_eq!(entries.invalid, 0);
@@ -1272,7 +1761,7 @@ mod tests {
         assert_eq!(entry.host, "1.2.3.4");
         assert_eq!(entry.credential, "u1");
         assert_eq!(entry.param("flow"), Some("xtls-rprx-vision"));
-        // encryption=none is the default and not stored.
+        // encryption=none is the default and not stored
         assert_eq!(entry.param("encryption"), None);
         assert_eq!(entry.param("security"), Some("tls"));
         assert_eq!(entry.param("sni"), Some("at.example.net"));
@@ -1284,6 +1773,22 @@ mod tests {
         assert_eq!(entry.param("path"), Some("/p/"));
         assert!(entry.param("extra").is_some());
         assert_output_round_trip(entry);
+    }
+
+    /// Xray renamed the transport `splithttp` to `xhttp`; the settings
+    /// block under the old `splithttpSettings` key parses the same way.
+    #[test]
+    fn the_old_splithttp_settings_key_parses() {
+        let entry = parse_one(
+            r#"{"outbounds":[{"protocol":"vless","tag":"s",
+                "settings":{"vnext":[{"address":"h.example.com","port":443,
+                    "users":[{"id":"u1","encryption":"none"}]}]},
+                "streamSettings":{"network":"splithttp","security":"tls",
+                    "splithttpSettings":{"path":"/ray","host":"h.example.com"}}}]}"#,
+        );
+        assert_eq!(entry.param("type"), Some("splithttp"));
+        assert_eq!(entry.param("path"), Some("/ray"));
+        assert_eq!(entry.param("host"), Some("h.example.com"));
     }
 
     #[test]
@@ -1316,7 +1821,7 @@ mod tests {
         assert_eq!(first.param("type"), Some("ws"));
         assert_eq!(first.param("path"), Some("/rutube"));
         assert_eq!(first.param("host"), Some("rutube.example.net"));
-        // loopback is not a proxy.
+        // loopback is not a proxy
         assert_eq!(result.unsupported, 0);
         for entry in &result.entries {
             assert_output_round_trip(entry);
@@ -1337,7 +1842,7 @@ mod tests {
         assert_eq!(vmess.param("aid"), Some("32"));
         assert_eq!(vmess.param("scy"), Some("aes-128-gcm"));
         assert_eq!(vmess.param("tls"), Some("tls"));
-        // Bare TCP is the implicit transport and is not stored.
+        // Bare TCP is the implicit transport and is not stored
         assert_eq!(vmess.param("net"), None);
         assert_output_round_trip(&vmess);
 
@@ -1369,6 +1874,92 @@ mod tests {
         );
         assert_eq!(socks.scheme, Scheme::Socks5);
         assert_eq!(socks.credential, "u:p");
+        assert_output_round_trip(&socks);
+    }
+
+    /// A socks server without a `users` list is a no-auth proxy: one entry
+    /// with the empty credential pair.
+    #[test]
+    fn a_socks_server_without_users_is_no_auth() {
+        let socks = parse_one(
+            r#"{"outbounds":[{"tag":"k","protocol":"socks",
+                "settings":{"servers":[{"address":"h.example.com","port":1080}]}}]}"#,
+        );
+        assert_eq!(socks.scheme, Scheme::Socks5);
+        assert_eq!(socks.credential, ":");
+        assert_output_round_trip(&socks);
+    }
+
+    /// A Shadowsocks record without a `password` is invalid, not a no-auth
+    /// proxy.
+    #[test]
+    fn a_shadowsocks_without_password_is_invalid() {
+        let result = parse_payload(
+            r#"{"outbounds":[{"type":"shadowsocks","tag":"s","server":"h.example.com",
+                "server_port":8388,"method":"aes-256-gcm"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(result.entries.len(), 0);
+        assert_eq!(result.invalid, 1);
+    }
+
+    /// sing-box spells the SOCKS protocol version explicitly; only 5 has a
+    /// URI representation, an explicit 4 is counted as unsupported instead
+    /// of being served as a socks5 URI.
+    #[test]
+    fn a_native_socks4_outbound_is_unsupported() {
+        let result = parse_payload(
+            r#"{"outbounds":[{"type":"socks","tag":"k4","server":"h.example.com",
+                "server_port":1080,"version":"4","username":"u","password":"p"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(result.entries.len(), 0);
+        assert_eq!(result.unsupported, 1);
+        assert_eq!(result.invalid, 0);
+    }
+
+    /// An Xray `port` may be spelled as a JSON string; it parses like the
+    /// number form.
+    #[test]
+    fn an_xray_port_spelled_as_a_string_parses() {
+        let entry = parse_one(
+            r#"{"outbounds":[{"tag":"t","protocol":"trojan",
+                "settings":{"servers":[{"address":"h.example.com","port":"443","password":"pw"}]}}]}"#,
+        );
+        assert_eq!(entry.port, 443);
+    }
+
+    /// A missing or non-string `tag` falls back to a `host:port` name, an
+    /// IPv6 host bracketed the way a URI authority spells it.
+    #[test]
+    fn a_missing_or_non_string_tag_falls_back_to_host_port() {
+        let result = parse_payload(
+            r#"{"outbounds":[
+                {"type":"trojan","server":"h.example.com","server_port":443,"password":"p"},
+                {"type":"trojan","tag":4,"server":"[2001:db8::1]","server_port":8443,
+                 "password":"p"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(result.entries.len(), 2);
+        assert_eq!(result.invalid, 0);
+        assert_eq!(result.entries[0].name, "h.example.com:443");
+        assert_eq!(result.entries[1].name, "[2001:db8::1]:8443");
+    }
+
+    /// WS headers other than `Host` are part of the handshake identity and
+    /// pass through as `headers.<name>` parameters.
+    #[test]
+    fn ws_headers_other_than_host_pass_through() {
+        let entry = parse_one(
+            r#"{"outbounds":[{"protocol":"vless","tag":"w",
+                "settings":{"vnext":[{"address":"h.example.com","port":443,
+                    "users":[{"id":"u1","encryption":"none"}]}]},
+                "streamSettings":{"network":"ws","security":"none",
+                    "wsSettings":{"path":"/ws",
+                        "headers":{"Host":"ws.example.net","Authorization":"Basic ZZ"}}}}]}"#,
+        );
+        assert_eq!(entry.param("host"), Some("ws.example.net"));
+        assert_eq!(entry.param("headers.Authorization"), Some("Basic ZZ"));
     }
 
     #[test]
@@ -1397,9 +1988,62 @@ mod tests {
                 {"protocol":"vless","settings":{}}]}"#,
         )
         .unwrap();
-        // The first outbound is valid: `tag` is optional like in Clash.
+        // The first outbound is valid: `tag` is optional like in Clash
         assert_eq!(result.entries.len(), 1);
         assert_eq!(result.invalid, 4);
+    }
+
+    /// An empty server is not a proxy: it must be counted as invalid instead
+    /// of stored as a row whose host is the empty string. An oversized host
+    /// or credential is a storage bomb the same way (the vector formats are
+    /// not bounded as a whole the way a URI list is).
+    #[test]
+    fn an_empty_or_oversized_server_is_invalid() {
+        let long = "h".repeat(crate::parsers::uri::MAX_PARAM_BYTES + 1);
+        let payload = format!(
+            r#"{{"outbounds":[
+                {{"type":"vless","tag":"empty","server":"","server_port":443,"uuid":"u"}},
+                {{"type":"vless","tag":"huge","server":"{long}","server_port":443,"uuid":"u"}},
+                {{"type":"trojan","tag":"ok","server":"h.example.com","server_port":443,
+                 "password":"p"}}]}}"#
+        );
+        let result = parse_payload(&payload).unwrap();
+        assert_eq!(result.entries.len(), 1);
+        assert_eq!(result.invalid, 2);
+    }
+
+    /// The fallback `host:port` name of a tagless outbound is built from the
+    /// already-capped host, and the `[]:`/port suffix adds up to 8 bytes on
+    /// top of it. A host at the very edge of the server cap must still parse
+    /// without a `tag`: the placeholder is cut with that headroom so it cannot
+    /// slip over the name cap (the same outbound with a tag would pass).
+    #[test]
+    fn a_boundary_host_without_a_tag_stays_within_the_name_cap() {
+        let host = "h".repeat(crate::parsers::uri::MAX_PARAM_BYTES);
+        let payload = format!(
+            r#"{{"outbounds":[{{"type":"trojan","server":"{host}","server_port":443,
+             "password":"p"}}]}}"#
+        );
+        let result = parse_payload(&payload).unwrap();
+        assert_eq!(result.entries.len(), 1, "invalid: {}", result.invalid);
+        let name = &result.entries[0].name;
+        assert!(name.ends_with(":443"));
+        assert!(name.len() <= crate::parsers::uri::MAX_PARAM_BYTES);
+    }
+
+    /// The stored host must have one shape whatever the source spelled it:
+    /// the URI parser stores the bare literal, so a server written the URI
+    /// way (`[2001:db8::1]`) is stored bare too.
+    #[test]
+    fn a_bracketed_ipv6_server_is_stored_bare() {
+        let result = parse_payload(
+            r#"{"outbounds":[
+                {"type":"trojan","tag":"v6","server":"[2001:db8::1]","server_port":443,
+                 "password":"p"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(result.entries.len(), 1);
+        assert_eq!(result.entries[0].host, "2001:db8::1");
     }
 
     /// An Xray endpoint may carry several credentials in `users`; each is a
@@ -1435,7 +2079,7 @@ mod tests {
             credentials,
             ["user-one", "user-two", "vm-one", "vm-two", "u1:p1", "u2:p2"]
         );
-        // Per-user fields stay on their own entry.
+        // Per-user fields stay on their own entry
         assert_eq!(result.entries[0].param("flow"), Some("xtls-rprx-vision"));
         assert_eq!(result.entries[1].param("flow"), None);
         for entry in &result.entries {
@@ -1445,9 +2089,9 @@ mod tests {
 
     /// One junk user element costs only itself: the credentials around it
     /// still parse, and an outbound in which *no* endpoint yields a
-    /// credential is counted as invalid instead of vanishing quietly. An
-    /// endpoint whose users are all unusable is only a debug log when a
-    /// sibling endpoint did produce one.
+    /// credential is counted as invalid instead of vanishing quietly. The
+    /// junk element is counted as invalid too, with one debug summary for
+    /// the whole outbound.
     #[test]
     fn unusable_xray_users_are_skipped_not_fatal() {
         let result = parse_payload(
@@ -1462,7 +2106,28 @@ mod tests {
         .unwrap();
         assert_eq!(result.entries.len(), 1);
         assert_eq!(result.entries[0].credential, "good");
-        assert_eq!(result.invalid, 1);
+        // The junk user and the outbound whose only endpoint yields nothing
+        assert_eq!(result.invalid, 2);
+    }
+
+    /// Non-object elements of the endpoint arrays (`vnext`, `servers`) and
+    /// of `users` are junk: they cost their number in `invalid` and one
+    /// line in the per-outbound summary, not a silent drop.
+    #[test]
+    fn non_object_elements_are_counted_invalid() {
+        let result = parse_payload(
+            r#"{"outbounds":[
+                {"tag":"v","protocol":"vless",
+                 "settings":{"vnext":["junk",{"address":"1.2.3.4","port":443,
+                    "users":[{"id":"good","encryption":"none"}]}]}},
+                {"tag":"t","protocol":"trojan",
+                 "settings":{"servers":[{"address":"5.6.7.8","port":443,"password":"pw"},
+                    "junk"]}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(result.entries.len(), 2);
+        // One junk element per outbound
+        assert_eq!(result.invalid, 2);
     }
 
     /// An unusable `vnext` element costs only its own endpoint: the
@@ -1617,6 +2282,10 @@ mod tests {
         assert!(parse_payload("[]").is_err());
         assert!(parse_payload("42").is_err());
         assert!(parse_payload("not json").is_err());
+        // The pinned contract for an empty outbound list: a valid payload
+        // carrying no proxies, not an error
+        let empty = parse_payload(r#"{"outbounds":[]}"#).unwrap();
+        assert_eq!(empty.entries.len(), 0);
     }
 
     #[test]
@@ -1634,7 +2303,7 @@ mod tests {
         // The host/credential reject already covers those two fields; this
         // asserts the per-param.value loop catches a `\n` smuggled into a
         // outbound's query-style param (sing-box params bypass parse_query
-        // and are emitted verbatim by the serializer).
+        // and are emitted verbatim by the serializer)
         let result = parse_payload(
             r#"{"outbounds":[{"type":"trojan","tag":"evil","server":"h.example.com","server_port":443,"password":"p","network":"ws\nvless://SMUGGLED@7.7.7.7:443#pwn"}]}"#,
         )
@@ -1657,10 +2326,137 @@ mod tests {
         assert_eq!(result.invalid, 1);
     }
 
+    /// The per-field byte cap applies to a single parameter too: an
+    /// overlong value, and separately an overlong key, is rejected like
+    /// an oversized server, not stored.
+    #[test]
+    fn an_oversized_parameter_value_or_key_is_rejected() {
+        let long_value = "v".repeat(crate::parsers::uri::MAX_PARAM_BYTES + 1);
+        let result = parse_payload(&format!(
+            r#"{{"outbounds":[{{"type":"trojan","tag":"t","server":"h","server_port":1,
+                "password":"p","note":"{long_value}"}}]}}"#
+        ))
+        .unwrap();
+        assert_eq!(result.entries.len(), 0);
+        assert_eq!(result.invalid, 1);
+
+        let long_key = "k".repeat(crate::parsers::uri::MAX_PARAM_BYTES + 1);
+        let result = parse_payload(&format!(
+            r#"{{"outbounds":[{{"type":"trojan","tag":"t","server":"h","server_port":1,
+                "password":"p","{long_key}":"v"}}]}}"#
+        ))
+        .unwrap();
+        assert_eq!(result.entries.len(), 0);
+        assert_eq!(result.invalid, 1);
+    }
+
+    /// An explicit `reality.enabled: false` switches REALITY off, public key
+    /// or not: the node is a plain TLS node then.
+    #[test]
+    fn an_explicitly_disabled_reality_is_off() {
+        let entry = parse_one(
+            r#"{"outbounds":[{"type":"vless","tag":"r","server":"h.example.com","server_port":443,
+                "uuid":"u1",
+                "tls":{"enabled":true,"server_name":"s.example.com",
+                       "reality":{"enabled":false,"public_key":"PBK"}}}]}"#,
+        );
+        assert_eq!(entry.param("security"), Some("tls"));
+        assert_eq!(entry.param("pbk"), None);
+    }
+
+    /// The mKCP and QUIC transports have no URI spelling the clients
+    /// understand: their settings block must pass through as one unknown
+    /// parameter instead of being dropped.
+    #[test]
+    fn the_kcp_and_quic_settings_pass_through() {
+        let kcp = parse_one(
+            r#"{"outbounds":[{"protocol":"vless","tag":"k",
+                "settings":{"vnext":[{"address":"h.example.com","port":443,
+                    "users":[{"id":"u1","encryption":"none"}]}]},
+                "streamSettings":{"network":"kcp","security":"none",
+                    "kcpSettings":{"seed":"s0ed","header":{"type":"srtp"}}}}]}"#,
+        );
+        assert_eq!(kcp.param("type"), Some("kcp"));
+        let settings = kcp
+            .param("kcpSettings")
+            .expect("the kcp settings must survive");
+        assert!(settings.contains("s0ed"), "{settings}");
+
+        let quic = parse_one(
+            r#"{"outbounds":[{"protocol":"vless","tag":"q",
+                "settings":{"vnext":[{"address":"h.example.com","port":443,
+                    "users":[{"id":"u1","encryption":"none"}]}]},
+                "streamSettings":{"network":"quic","security":"none",
+                    "quicSettings":{"security":"aes-128-gcm","key":"k"}}}]}"#,
+        );
+        assert_eq!(quic.param("type"), Some("quic"));
+        let settings = quic
+            .param("quicSettings")
+            .expect("the quic settings must survive");
+        assert!(settings.contains("aes-128-gcm"), "{settings}");
+    }
+
+    /// The keys of a transport settings block the mapping does not consume
+    /// describe the transport and must not be dropped.
+    #[test]
+    fn unused_transport_settings_keys_survive() {
+        let entry = parse_one(
+            r#"{"outbounds":[{"protocol":"vless","tag":"w",
+                "settings":{"vnext":[{"address":"h.example.com","port":443,
+                    "users":[{"id":"u1","encryption":"none"}]}]},
+                "streamSettings":{"network":"ws","security":"none",
+                    "wsSettings":{"path":"/ws","maxEarlyData":2048,
+                        "earlyDataHeaderName":"Sec-WebSocket-Protocol"}}}]}"#,
+        );
+        assert_eq!(entry.param("path"), Some("/ws"));
+        assert_eq!(entry.param("maxEarlyData"), Some("2048"));
+        assert_eq!(
+            entry.param("earlyDataHeaderName"),
+            Some("Sec-WebSocket-Protocol")
+        );
+    }
+
+    /// Xray renamed the TCP transport to `raw`; it is the same transport and
+    /// carries the same settings block.
+    #[test]
+    fn the_raw_transport_is_the_tcp_one() {
+        let entry = parse_one(
+            r#"{"outbounds":[{"protocol":"vless","tag":"r",
+                "settings":{"vnext":[{"address":"h.example.com","port":443,
+                    "users":[{"id":"u1","encryption":"none"}]}]},
+                "streamSettings":{"network":"raw","security":"none",
+                    "rawSettings":{"header":{"type":"http",
+                        "request":{"path":["/raw"],"headers":{"Host":["raw.example.net"]}}}}}}]}"#,
+        );
+        assert_eq!(entry.param("type"), Some("tcp"));
+        assert_eq!(entry.param("headertype"), Some("http"));
+        assert_eq!(entry.param("path"), Some("/raw"));
+        assert_eq!(entry.param("host"), Some("raw.example.net"));
+    }
+
+    /// An endpoint with more users than the cap yields only the first ones;
+    /// the rest are counted as invalid.
+    #[test]
+    fn the_users_of_an_endpoint_are_capped() {
+        let users: Vec<String> = (0..40)
+            .map(|i| format!(r#"{{"id":"u{i}","encryption":"none"}}"#))
+            .collect();
+        let payload = format!(
+            r#"{{"outbounds":[{{"protocol":"vless","tag":"m",
+                "settings":{{"vnext":[{{"address":"h.example.com","port":443,
+                    "users":[{}]}}]}}}}]}}"#,
+            users.join(",")
+        );
+        let result = parse_payload(&payload).unwrap();
+        assert_eq!(result.entries.len(), MAX_USERS_PER_ENDPOINT);
+        assert_eq!(result.invalid, 40 - MAX_USERS_PER_ENDPOINT);
+    }
+
     // Fixture tests against the real sing-box/Xray samples `test-sing.txt`
     // (single Xray config) and `test-sing2.txt` (v2rayN share array). The
-    // fixtures are gitignored (real credentials) and never committed;
-    // these tests skip themselves when the files are absent.
+    // fixtures are gitignored (real credentials) and never committed, so
+    // these tests are ignored by default: the committed synthetic fixtures
+    // below carry the mandatory coverage
 
     fn fixture_payload(name: &str) -> Option<String> {
         std::fs::read_to_string(
@@ -1669,20 +2465,90 @@ mod tests {
         .ok()
     }
 
+    /// The committed synthetic fixture: generated outbounds without real
+    /// credentials, committed so the fixture tests always run.
+    fn synthetic_fixture(name: &str) -> String {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("fixture {} unreadable: {e}", path.display()))
+    }
+
+    /// The transports and TLS modes the synthetic fixture must cover, so a
+    /// shrunken fixture cannot silently reduce the coverage.
+    fn assert_variety(entries: &[ProxyEntry]) {
+        let mut transports: Vec<&str> = entries.iter().filter_map(|e| e.param("type")).collect();
+        transports.sort_unstable();
+        transports.dedup();
+        assert!(transports.contains(&"ws"), "{transports:?}");
+        assert!(transports.contains(&"grpc"), "{transports:?}");
+        assert!(transports.contains(&"http"), "{transports:?}");
+        let reality = entries
+            .iter()
+            .filter(|e| e.param("security") == Some("reality"))
+            .count();
+        assert!(reality > 0, "no REALITY node in the fixture");
+        let tls = entries
+            .iter()
+            .filter(|e| e.param("security") == Some("tls"))
+            .count();
+        assert!(tls > 0, "no TLS node in the fixture");
+    }
+
     #[test]
-    fn fixture_single_config_parses_and_round_trips() {
-        let Some(payload) = fixture_payload("test-sing.txt") else {
-            eprintln!("skipped: test-sing.txt fixture is absent (gitignored debug file)");
-            return;
-        };
+    fn synthetic_fixture_single_config_parses_and_round_trips() {
+        let payload = synthetic_fixture("singbox-config.json");
         let result = parse_payload(&payload).unwrap();
-        // The whole-pipeline path must auto-detect the format too.
+        // The whole-pipeline path must auto-detect the format too
         let via_auto =
             crate::parsers::parse_subscription(&payload, crate::models::Encoding::Auto, None)
                 .unwrap();
         assert_eq!(via_auto.format, crate::models::InputFormat::SingBoxJson);
         assert_eq!(via_auto.entries.len(), result.entries.len());
-        assert_eq!(via_auto.clash_skipped, 0);
+        assert_eq!(via_auto.skipped, 0);
+        assert_eq!(result.invalid, 0, "no outbound should be malformed");
+        assert_eq!(result.unsupported, 0);
+        assert_eq!(result.entries.len(), 32);
+        assert!(result.entries.iter().all(|e| e.scheme == Scheme::Vless));
+        assert_variety(&result.entries);
+        for entry in &result.entries {
+            assert_output_round_trip(entry);
+        }
+    }
+
+    #[test]
+    fn synthetic_fixture_share_array_parses_and_round_trips() {
+        let payload = synthetic_fixture("singbox-share.json");
+        let result = parse_payload(&payload).unwrap();
+        let via_auto =
+            crate::parsers::parse_subscription(&payload, crate::models::Encoding::Auto, None)
+                .unwrap();
+        assert_eq!(via_auto.format, crate::models::InputFormat::SingBoxJson);
+        assert_eq!(via_auto.entries.len(), result.entries.len());
+        assert_eq!(via_auto.skipped, 0);
+        assert_eq!(result.invalid, 0, "no outbound should be malformed");
+        assert_eq!(result.unsupported, 0);
+        assert_eq!(result.entries.len(), 72);
+        assert_variety(&result.entries);
+        for entry in &result.entries {
+            assert_output_round_trip(entry);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the local gitignored fixture test-sing.txt"]
+    fn fixture_single_config_parses_and_round_trips() {
+        let payload = fixture_payload("test-sing.txt")
+            .expect("the local gitignored fixture test-sing.txt is required for this test");
+        let result = parse_payload(&payload).unwrap();
+        // The whole-pipeline path must auto-detect the format too
+        let via_auto =
+            crate::parsers::parse_subscription(&payload, crate::models::Encoding::Auto, None)
+                .unwrap();
+        assert_eq!(via_auto.format, crate::models::InputFormat::SingBoxJson);
+        assert_eq!(via_auto.entries.len(), result.entries.len());
+        assert_eq!(via_auto.skipped, 0);
         assert_eq!(result.invalid, 0, "no outbound should be malformed");
         assert_eq!(result.unsupported, 0);
         assert!(
@@ -1697,18 +2563,17 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the local gitignored fixture test-sing2.txt"]
     fn fixture_share_array_parses_and_round_trips() {
-        let Some(payload) = fixture_payload("test-sing2.txt") else {
-            eprintln!("skipped: test-sing2.txt fixture is absent (gitignored debug file)");
-            return;
-        };
+        let payload = fixture_payload("test-sing2.txt")
+            .expect("the local gitignored fixture test-sing2.txt is required for this test");
         let result = parse_payload(&payload).unwrap();
         let via_auto =
             crate::parsers::parse_subscription(&payload, crate::models::Encoding::Auto, None)
                 .unwrap();
         assert_eq!(via_auto.format, crate::models::InputFormat::SingBoxJson);
         assert_eq!(via_auto.entries.len(), result.entries.len());
-        assert_eq!(via_auto.clash_skipped, 0);
+        assert_eq!(via_auto.skipped, 0);
         assert_eq!(result.invalid, 0, "no outbound should be malformed");
         assert_eq!(result.unsupported, 0);
         assert!(

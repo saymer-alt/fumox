@@ -5,12 +5,20 @@
 {% block content %}
 <div class="page-head">
   <h1 class="mono">{{ proxy.scheme }}:// {{ proxy.host }}:<wbr>{{ proxy.port }}</h1>
-  <span id="status-badge" aria-live="polite" aria-atomic="true">
-    {% if proxy.status == "alive" %}<span class="badge alive">{{ self.t("common.status_alive") }}</span>
-    {% else if proxy.status == "ready" %}<span class="badge ready">{{ self.t("common.status_ready") }}</span>
-    {% else if proxy.status == "quarantine" %}<span class="badge quarantine">{{ self.t("common.status_quarantine") }}</span>
-    {% else if proxy.status == "removed" %}<span class="badge removed">{{ self.t("common.status_removed") }}</span>
-    {% else %}<span class="badge unknown">{{ self.t("common.status_unknown") }}</span>{% endif %}
+  {#- The live region is the outer span and is never touched by a swap:
+      a live region that is recreated with every swap is never announced
+      (the pattern of profiles/detail.html). The reset action swaps
+      outerHTML of the inner #status-badge — the server fragment carries
+      its own id — so this wrapper stays in the DOM and announces every
+      status change. -#}
+  <span aria-live="polite" aria-atomic="true">
+    <span id="status-badge" aria-live="polite" aria-atomic="true">
+      {% if proxy.status == "alive" %}<span class="badge alive">{{ self.t("common.status_alive") }}</span>
+      {% else if proxy.status == "ready" %}<span class="badge ready">{{ self.t("common.status_ready") }}</span>
+      {% else if proxy.status == "quarantine" %}<span class="badge quarantine">{{ self.t("common.status_quarantine") }}</span>
+      {% else if proxy.status == "removed" %}<span class="badge removed">{{ self.t("common.status_removed") }}</span>
+      {% else %}<span class="badge unknown">{{ self.t("common.status_unknown") }}</span>{% endif %}
+    </span>
   </span>
   {# Unprobeable: UDP-based schemes the probe daemon cannot health-check
      (tuic, mieru, meow-rs cannot tunnel through them); they stay `unknown`
@@ -20,11 +28,25 @@
   {% endif %}
   <span class="spacer"></span>
   <div class="row-actions">
+    {#- The slot stands next to the form like the toggle-error slot of
+        the profile card: a network failure (htmx:sendError) never
+        reaches the server, so no toast comes back and the action would
+        stay silent without a slot of its own. -#}
+    <form method="post" action="/admin/proxies/{{ proxy.id }}/measure-speed"
+          hx-post="/admin/proxies/{{ proxy.id }}/measure-speed" hx-target="#speed-request-status" hx-swap="innerHTML"
+          hx-disabled-elt="find button" data-error-target="speed-request-error">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <button class="btn" type="submit">{{ self.t("px.measure_speed") }}</button>
+    </form>
+    <span id="speed-request-status" aria-live="polite" aria-atomic="true"></span>
+    <span id="speed-request-error" class="error-text" role="alert" data-error-fallback="{{ self.t("common.action_failed") }}"></span>
     <form method="post" action="/admin/proxies/{{ proxy.id }}/reset"
-          hx-post="/admin/proxies/{{ proxy.id }}/reset" hx-target="#status-badge" hx-swap="outerHTML">
+          hx-post="/admin/proxies/{{ proxy.id }}/reset" hx-target="#status-badge" hx-swap="outerHTML"
+          data-error-target="reset-error">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
       <button class="btn" type="submit">{{ self.t("px.reset_status") }}</button>
     </form>
+    <span id="reset-error" class="error-text" role="alert" data-error-fallback="{{ self.t("common.action_failed") }}"></span>
   </div>
 </div>
 
@@ -35,17 +57,23 @@
       <tr><th>{{ self.t("common.name") }}</th><td class="small">{{ self.display_name(&proxy.name, &proxy.host, proxy.port) }}</td></tr>
       <tr><th>{{ self.t("common.protocol") }}</th><td class="mono small">{{ proxy.scheme }}</td></tr>
       <tr><th>{{ self.t("px.address") }}</th><td class="mono small">{{ proxy.host }}:<wbr>{{ proxy.port }}</td></tr>
-      {# The credential is shown in the open: the card also renders the raw
-         subscription line and the parsed params JSON below, both of which
-         carry the same secret, masking just this row was a false comfort. #}
-      <tr><th>{{ self.t("px.credential") }}</th><td class="mono small">{{ proxy.credential }}</td></tr>
-      <tr><th>{{ self.t("px.fingerprint") }}</th><td class="mono small">{{ proxy.fingerprint }}</td></tr>
+      {# The credential is a secret and the panel never shows it in the
+         open: the card renders the mask, and so do the params and the
+         raw line below — masking this row alone would be a false comfort. #}
+      <tr><th>{{ self.t("px.credential") }}</th><td class="mono small">{{ credential_display }}</td></tr>
+      {# The fingerprint is deliberately not shown next to the masked
+         credential: it is a plain hash over the credential pre-image, so
+         displaying it would hand an offline brute-force of the credential
+         to anyone who can open the card. #}
     </table>
+    <p class="hint">{{ self.t("px.secret_note") }}</p>
 
-    {# Opening the card auto-refreshes these facts from every available
-       GeoLite2 database (the server does it while rendering the row) ,
-       Country/City/ASN and the resolved IP are always current. #}
+    {# Opening the card schedules a geo refresh from every available
+       GeoLite2 database (the server does it in the background, so the
+       card never waits for the resolver). The values below are the
+       stored ones: the fresh facts show up on the next open. #}
     <h3>{{ self.t("px.geography") }}</h3>
+    <p class="hint">{{ self.t("px.geography_hint") }}</p>
     <table class="kv">
       <tr><th>{{ self.t("common.country") }}</th><td>{{ self.flag(proxy.geo_country) }}
         {% match proxy.geo_country %}
@@ -68,6 +96,58 @@
       <tr><th>{{ self.t("px.resolved_ip") }}</th><td class="mono small">
         {% match proxy.resolved_ip %}
           {% when Some with (ip) %}{{ ip }}
+          {% when None %}<span class="muted">–</span>
+        {% endmatch %}
+      </td></tr>
+    </table>
+
+    {#- The egress facts: what the Cloudflare trace saw through the
+        tunnel during the T2 cycle. Written by the probe (`trace_url` via
+        the pinned listener); `egress_country`/`egress_asn` are filled by
+        the server's egress backfill from the mmdb files, so they can lag
+        behind the trace itself — the hint says which side wrote what. -#}
+    <h3>{{ self.t("px.egress_title") }}</h3>
+    <p class="hint">{{ self.t("px.egress_hint") }}</p>
+    <table class="kv">
+      <tr><th>{{ self.t("px.egress_ip") }}</th><td class="mono small">
+        {% match proxy.egress_ip %}
+          {% when Some with (ip) %}{{ ip }}
+          {% when None %}<span class="muted">–</span>
+        {% endmatch %}
+      </td></tr>
+      <tr><th>{{ self.t("px.cf_colo") }}</th><td class="mono small">
+        {% match proxy.cf_colo %}
+          {% when Some with (colo) %}{{ colo }}
+          {% when None %}<span class="muted">–</span>
+        {% endmatch %}
+      </td></tr>
+      <tr><th>{{ self.t("px.cf_loc") }}</th><td>
+        {% match proxy.cf_loc %}
+          {% when Some with (loc) %}{{ loc }}
+          {% when None %}<span class="muted">–</span>
+        {% endmatch %}
+      </td></tr>
+      <tr><th>{{ self.t("px.cf_warp") }}</th><td class="mono small">
+        {% match proxy.cf_warp %}
+          {% when Some with (warp) %}{{ warp }}
+          {% when None %}<span class="muted">–</span>
+        {% endmatch %}
+      </td></tr>
+      <tr><th>{{ self.t("px.egress_country") }}</th><td>{{ self.flag(proxy.egress_country) }}
+        {% match proxy.egress_country %}
+          {% when Some with (country) %}{{ country }}
+          {% when None %}<span class="muted">–</span>
+        {% endmatch %}
+      </td></tr>
+      <tr><th>{{ self.t("px.egress_asn") }}</th><td class="mono small">
+        {% match proxy.egress_asn %}
+          {% when Some with (asn) %}{{ asn }}
+          {% when None %}<span class="muted">–</span>
+        {% endmatch %}
+      </td></tr>
+      <tr><th>{{ self.t("px.egress_asn_org") }}</th><td>
+        {% match proxy.egress_asn_org %}
+          {% when Some with (org) %}{{ org }}
           {% when None %}<span class="muted">–</span>
         {% endmatch %}
       </td></tr>
@@ -98,11 +178,18 @@
       <h3>{{ self.t("px.unknown_params") }}</h3>
       <pre class="mono small">{{ unknown_params_display }}</pre>
     {% endif %}
+    {#- The trace fields the row does not keep in dedicated columns
+        ([network].trace_fields beyond ip/colo/loc/warp). Same shape as the
+        params block: a JSON blob the operator reads, nothing to click. -#}
+    {% if !trace_json_display.is_empty() %}
+      <h3>{{ self.t("px.trace_json_title") }}</h3>
+      <pre class="mono small">{{ trace_json_display }}</pre>
+    {% endif %}
   </div>
 
   <div class="panel">
     <h2>{{ self.t("px.raw_line") }}</h2>
-    {% match proxy.raw_line %}
+    {% match raw_line_display %}
       {% when Some with (line) %}<pre class="mono small">{{ line }}</pre>
       {% when None %}<p class="muted">{{ self.t("px.raw_line_missing") }}</p>
     {% endmatch %}
@@ -136,9 +223,16 @@
 <div class="panel">
   <h2>{{ self.t("px.history_title") }}</h2>
   {#- Live refresh: the same fragment is re-fetched every 10 s. Works with
-      plain HTMX; without JS the initial server render is shown. -#}
-  <div id="probe-history"
-       aria-live="polite" aria-atomic="false"
+      plain HTMX; without JS the initial server render is shown. The table
+      is silent, the status line next to it counts the rows that appeared
+      since the last poll: a live region on a table that is re-rendered
+      wholesale would read the whole table out every time. -#}
+  <span id="probe-status" class="live-status" role="status" aria-live="polite" data-new-records="{{ self.t("common.new_records") }}"></span>
+  {#- The slot the error handler prints into when the poll itself fails
+      (the network dropped, the server answered with an error): without
+      it the table would silently go stale. -#}
+  <span id="probe-history-error" class="error-text" role="alert" data-error-fallback="{{ self.t("common.action_failed") }}"></span>
+  <div id="probe-history" data-live-status="probe-status" data-error-target="probe-history-error"
        hx-get="/admin/proxies/{{ proxy.id }}/probe-history"
        hx-trigger="every 10s" hx-swap="innerHTML">
     {% include "proxies/_history.html" %}

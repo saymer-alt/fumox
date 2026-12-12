@@ -1,17 +1,35 @@
 //! Source fetcher: HTTP download with SSRF protection, size caps and
 //! retries with exponential backoff.
 //!
-//! Error classification follows the single `error_class` vocabulary:
-//! `network` / `http_server` are recoverable and retried;
-//! `http_client` is not. An SSRF-blocked URL is reported as `http_client`
-//! with status 403, the source configuration is at fault and retrying
-//! cannot help.
+//! Every failure carries a class from the single `error_class` vocabulary
+//! (`network` / `http_server` / `http_client`): the coarse bucket the
+//! journal and the admin panel group failures by, not a retry verdict.
+//! Retryability is answered by [`FetchFailure::is_recoverable`], which
+//! retries everything except the two terminal cases: a `permanent` network
+//! failure (the URL itself is unusable) and [`FetchFailure::ResponseTooLarge`]
+//! (a body over the cap is over it on every attempt). An SSRF-blocked URL
+//! is reported as `http_client` with status 403, retrying cannot help.
+//!
+//! Two paths have to stay the same path: the address that was vetted and
+//! the address that is connected to. The client ignores the environment
+//! proxy configuration (`no_proxy()`) and the vetted address is pinned
+//! into the request (`resolve()`), so nothing between the check and the
+//! connect can move the connection elsewhere.
+//!
+//! One fetch has one wall-clock budget ([`MAX_FETCH_BUDGET`]): the first
+//! attempt, every retry and every backoff sleep share it, so a source
+//! that never recovers cannot hold a concurrency permit forever.
 
 use fumox_core::config::FetchConfig;
 use fumox_core::models::{ErrorClass, IpFamily};
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
+
+use crate::redact::redact_url;
 
 /// Maximum accepted URL length.
 const MAX_URL_LEN: usize = 2048;
@@ -25,7 +43,22 @@ const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(60);
 /// form bounds the field, but the config file and the `FUMOX_*` env layer
 /// do not, and each retry costs up to [`MAX_RETRY_BACKOFF`] while holding
 /// the source's in-flight mark and one concurrency permit.
-const MAX_RETRIES: u32 = 16;
+pub(crate) const MAX_RETRIES: u32 = 16;
+/// Wall-clock ceiling for one fetch: the initial attempt, every retry and
+/// every backoff sleep together. Without it, a source that keeps answering
+/// `503` holds a concurrency permit and the in-flight mark for the sum of
+/// every backoff.
+pub(crate) const MAX_FETCH_BUDGET: Duration = Duration::from_secs(180);
+
+/// The wall-clock ceiling of one fetch, in seconds; the admin panel quotes
+/// it next to the running refresh.
+pub(crate) fn budget_seconds() -> u64 {
+    MAX_FETCH_BUDGET.as_secs()
+}
+
+pub(crate) fn max_requests() -> u32 {
+    MAX_RETRIES + 1
+}
 
 /// A successfully downloaded payload.
 #[derive(Debug, Clone)]
@@ -33,6 +66,9 @@ pub struct FetchedPayload {
     pub http_status: u16,
     pub bytes: u64,
     pub body: Vec<u8>,
+    /// How many HTTP attempts produced the payload (first try plus every
+    /// retry).
+    pub attempts: u32,
 }
 
 /// Classified fetch failure, maps 1:1 onto the `error_class` vocabulary.
@@ -42,19 +78,75 @@ pub enum FetchFailure {
     Network {
         message: String,
         /// The URL itself is unusable (unparseable, no host, a scheme the
-        /// fetcher does not speak). No attempt can change the outcome, so it
-        /// is not retried; a real network fault is.
+        /// fetcher does not speak). No attempt can change the outcome, so
+        /// it is not retried; a real network fault is.
         permanent: bool,
+        /// How many HTTP attempts ended in this failure, stamped by
+        /// [`Fetcher::fetch`] once the loop is done; the constructors
+        /// default to 1.
+        attempts: u32,
     },
     #[error("server error: HTTP {status}")]
-    HttpServer { status: u16 },
-    #[error("client error: HTTP {status}")]
-    HttpClient { status: u16 },
+    HttpServer { status: u16, attempts: u32 },
+    #[error("client error: HTTP {status}{}", detail(.reason.as_deref()))]
+    HttpClient {
+        status: u16,
+        /// Why the request was refused, when the status code alone does
+        /// not explain it. The text reaches `fetch_log.error` and
+        /// `sources.last_error`, so it is the only trace the operator has
+        /// of a chain that lost its source headers on the way.
+        reason: Option<String>,
+        attempts: u32,
+    },
     #[error("response exceeds the {limit} byte cap")]
-    ResponseTooLarge { limit: u64 },
+    ResponseTooLarge { limit: u64, attempts: u32 },
+}
+
+/// Render the optional client-error cause as a display suffix.
+fn detail(reason: Option<&str>) -> String {
+    match reason {
+        Some(reason) => format!(": {reason}"),
+        None => String::new(),
+    }
 }
 
 impl FetchFailure {
+    /// A client error with an optional human-readable cause, what the
+    /// operator reads in `fetch_log` and in the source's `last_error`.
+    /// Synthesized client errors (SSRF 403, oversized-URL 414,
+    /// redirect-loop 508) always pass a reason: the status alone would
+    /// leave the operator guessing at a failure no upstream ever answered.
+    fn http_client_why(status: u16, reason: Option<&str>) -> Self {
+        FetchFailure::HttpClient {
+            status,
+            reason: reason.map(str::to_string),
+            attempts: 1,
+        }
+    }
+
+    /// Stamp the attempt count of a finished fetch. The constructors
+    /// default to 1; the retry loop of [`Fetcher::fetch`] knows the real
+    /// count and writes it here before returning the failure.
+    fn set_attempts(&mut self, attempts: u32) {
+        match self {
+            FetchFailure::Network { attempts: n, .. }
+            | FetchFailure::HttpServer { attempts: n, .. }
+            | FetchFailure::HttpClient { attempts: n, .. }
+            | FetchFailure::ResponseTooLarge { attempts: n, .. } => *n = attempts,
+        }
+    }
+
+    /// How many HTTP attempts ended in this failure (first try plus every
+    /// retry).
+    pub fn attempts(&self) -> u32 {
+        match self {
+            FetchFailure::Network { attempts, .. }
+            | FetchFailure::HttpServer { attempts, .. }
+            | FetchFailure::HttpClient { attempts, .. }
+            | FetchFailure::ResponseTooLarge { attempts, .. } => *attempts,
+        }
+    }
+
     /// The `error_class` this failure is journaled as.
     pub fn error_class(&self) -> ErrorClass {
         match self {
@@ -67,11 +159,10 @@ impl FetchFailure {
 
     /// Whether a retry can plausibly succeed.
     ///
-    /// Two classes are left out because the same attempt fails the same way
-    /// every time. `ResponseTooLarge` is a property of the body: a feed over
-    /// `[fetch].max_response_bytes` is still over it on the fourth try, and
-    /// every try reads the whole cap. A `permanent` network failure is a
-    /// malformed URL rather than a fault, so re-reading it cannot help.
+    /// Two classes are left out because the same attempt fails the same
+    /// way every time: `ResponseTooLarge` is a property of the body, and a
+    /// `permanent` network failure is a malformed URL rather than a fault,
+    /// so re-reading it cannot help.
     pub fn is_recoverable(&self) -> bool {
         matches!(
             self,
@@ -85,7 +176,7 @@ impl FetchFailure {
     /// Upstream HTTP status, when there was one.
     pub fn http_status(&self) -> Option<u16> {
         match self {
-            FetchFailure::HttpServer { status } | FetchFailure::HttpClient { status } => {
+            FetchFailure::HttpServer { status, .. } | FetchFailure::HttpClient { status, .. } => {
                 Some(*status)
             }
             _ => None,
@@ -93,11 +184,65 @@ impl FetchFailure {
     }
 }
 
+/// What kind of SSRF rejection this is.
+///
+/// A policy rejection is a property of the target and holds on every
+/// retry, a transient one says only that the name could not be resolved
+/// this time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SsrfRejectionKind {
+    /// The target is refused by the address policy: private, loopback or
+    /// link-local, or a host that cannot serve the requested address
+    /// family. The fetcher will refuse to dial it as well.
+    Policy,
+    /// The name could not be resolved: the resolver failed or the lookup
+    /// timed out. Nothing is known about the target.
+    Transient,
+}
+
 /// SSRF verdict for a URL or resolved IP.
 #[derive(Debug, thiserror::Error)]
 #[error("SSRF protection: {reason}")]
 pub struct SsrfRejection {
     pub reason: String,
+    pub kind: SsrfRejectionKind,
+}
+
+/// The DNS resolution + SSRF vetting layer of the fetch path.
+///
+/// A seam, not an abstraction for its own sake: the redirect loop must
+/// re-vet every hop, and the only honest way to test that is to answer
+/// the vetting question per host; a test supplies its own answers and
+/// counts the calls, turning "every hop is vetted again" from a claim in
+/// a doc comment into an assertion.
+pub(crate) trait HostResolver: Send + Sync {
+    fn resolve_and_vet<'a>(
+        &'a self,
+        host: &'a str,
+        family: IpFamily,
+    ) -> Pin<Box<dyn Future<Output = Result<IpAddr, SsrfRejection>> + Send + 'a>>;
+}
+
+/// The production resolver: resolve the host, vet every address it
+/// resolves to, and pick the connect address.
+struct SsrfResolver {
+    allow_private_urls: bool,
+    dns_timeout: Duration,
+}
+
+impl HostResolver for SsrfResolver {
+    fn resolve_and_vet<'a>(
+        &'a self,
+        host: &'a str,
+        family: IpFamily,
+    ) -> Pin<Box<dyn Future<Output = Result<IpAddr, SsrfRejection>> + Send + 'a>> {
+        Box::pin(vet_host(
+            host,
+            self.allow_private_urls,
+            family,
+            self.dns_timeout,
+        ))
+    }
 }
 
 /// HTTP client wrapper carrying the fetch policy (timeouts, size cap,
@@ -105,17 +250,40 @@ pub struct SsrfRejection {
 #[derive(Clone)]
 pub struct Fetcher {
     config: FetchConfig,
-    allow_private_urls: bool,
     pub(crate) dns_timeout: Duration,
+    /// The resolution + vetting layer; a seam so the redirect handling can
+    /// be tested against hosts a real resolver would refuse.
+    resolver: Arc<dyn HostResolver>,
+    budget: Duration,
 }
 
 impl Fetcher {
     pub fn new(config: FetchConfig, allow_private_urls: bool, dns_timeout: Duration) -> Self {
         Self {
+            resolver: Arc::new(SsrfResolver {
+                allow_private_urls,
+                dns_timeout,
+            }),
             config,
-            allow_private_urls,
             dns_timeout,
+            budget: MAX_FETCH_BUDGET,
         }
+    }
+
+    /// Replace the wall-clock budget of one fetch. Test-only: the shipped
+    /// budget is far too long for a test to wait out.
+    #[cfg(test)]
+    fn with_budget(mut self, budget: Duration) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    /// Replace the resolution + vetting layer. Test-only: hand out an
+    /// address per host and count the calls.
+    #[cfg(test)]
+    fn with_resolver(mut self, resolver: Arc<dyn HostResolver>) -> Self {
+        self.resolver = resolver;
+        self
     }
 
     /// Deployment-wide default family a source without its own `ip_family`
@@ -124,33 +292,55 @@ impl Fetcher {
         self.config.ip_family
     }
 
+    /// The retry count actually applied: the configured value capped at
+    /// [`MAX_RETRIES`].
+    fn effective_max_retries(&self) -> u32 {
+        self.config.max_retries.min(MAX_RETRIES)
+    }
+
     /// Build a one-shot client for a single fetch.
     ///
     /// reqwest exposes DNS override only on `ClientBuilder`, so the client
     /// is constructed per request with the vetted address pinned via
-    /// `resolve()`, this is what closes the DNS-rebinding window between
-    /// the SSRF check and the connect. Construction cost is negligible
-    /// against network latency at the scheduler's fetch rate.
+    /// `resolve()`: this closes the DNS-rebinding window between the SSRF
+    /// check and the connect. Construction cost is negligible against
+    /// network latency at the scheduler's fetch rate.
     ///
     /// `Policy::none()` is load-bearing, not a default: reqwest's redirect
-    /// layer would consume the 3xx internally and hand back only the final
-    /// response, which silently skips the per-hop SSRF vetting in
-    /// [`Self::fetch_once`]. `resolve()` does
-    /// not contain an automatic follow, it is a per-hostname DNS override,
-    /// ignored outright for IP literals and overridden by a port in the
-    /// redirect target, so the loop must see every hop itself.
+    /// layer would consume the 3xx internally and silently skip the
+    /// per-hop SSRF vetting in [`Self::fetch_once`]. `resolve()` is a
+    /// per-hostname DNS override, not an automatic follow (ignored for IP
+    /// literals, overridden by a port in the redirect target), so the loop
+    /// must see every hop itself.
+    ///
+    /// `no_proxy()` is load-bearing for the same reason: without it reqwest
+    /// picks the `HTTP_PROXY` / `ALL_PROXY` environment configuration up,
+    /// and the connection would leave the vetted address entirely, the
+    /// pinned address only describing the hop *to* the proxy. This process
+    /// has no egress-proxy setting, so the environment must not smuggle
+    /// one in.
     fn build_client(
         &self,
         host: &str,
         addr: SocketAddr,
+        deadline: tokio::time::Instant,
     ) -> Result<reqwest::Client, reqwest::Error> {
+        // reqwest is compiled without a crypto provider and panics when a
+        // client is built before one is installed
+        fumox_core::tls::install_crypto_provider();
+        // The request may not outlive the fetch budget: the whole-request
+        // timeout is the smaller of the configured read timeout and what
+        // is left of the budget
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let timeout = remaining.min(Duration::from_secs(self.config.read_timeout_secs));
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(self.config.connect_timeout_secs))
-            .timeout(Duration::from_secs(self.config.read_timeout_secs))
+            .timeout(timeout)
             .user_agent(self.config.user_agent.clone())
             .gzip(true)
             .brotli(true)
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .resolve(host, addr)
             .build()
     }
@@ -158,10 +348,15 @@ impl Fetcher {
     /// Fetch a URL with retries for recoverable failures.
     ///
     /// `headers` are extra request headers from the source configuration
-    /// (they may override the default User-Agent). `family` is the source's
-    /// preferred IP family; `None` inherits the deployment default from
-    /// `[fetch] ip_family`. The family is strict: when the host has no
-    /// address of that family the fetch fails with a client error.
+    /// (they may override the default User-Agent). `family` is the
+    /// source's preferred IP family; `None` inherits the deployment
+    /// default from `[fetch] ip_family`. The family is strict: when the
+    /// host has no address of that family the fetch fails with a client
+    /// error.
+    ///
+    /// The whole fetch shares one wall-clock budget ([`MAX_FETCH_BUDGET`]):
+    /// the retry count alone does not bound the time, the backoff grows
+    /// exponentially and every attempt adds a connect plus a read timeout.
     pub async fn fetch(
         &self,
         url: &str,
@@ -169,7 +364,7 @@ impl Fetcher {
         family: Option<IpFamily>,
     ) -> Result<FetchedPayload, FetchFailure> {
         let family = family.unwrap_or(self.config.ip_family);
-        let max_retries = self.config.max_retries.min(MAX_RETRIES);
+        let max_retries = self.effective_max_retries();
         if max_retries != self.config.max_retries {
             tracing::warn!(
                 configured = self.config.max_retries,
@@ -177,16 +372,30 @@ impl Fetcher {
                 "[fetch].max_retries is above the supported ceiling; using the ceiling"
             );
         }
+        let deadline = tokio::time::Instant::now() + self.budget;
         let mut attempt = 0u32;
         loop {
-            match self.fetch_once(url, headers, family).await {
-                Ok(payload) => return Ok(payload),
-                Err(failure) => {
+            match self.fetch_once(url, headers, family, deadline).await {
+                Ok(mut payload) => {
+                    payload.attempts = attempt + 1;
+                    return Ok(payload);
+                }
+                Err(mut failure) => {
+                    failure.set_attempts(attempt + 1);
                     if attempt >= max_retries || !failure.is_recoverable() {
                         return Err(failure);
                     }
                     let delay = self.backoff_delay(attempt);
+                    // A backoff that would run past the budget is not slept
+                    // through: the budget is the ceiling, and the fetch
+                    // ends with the cause of the failure rather than a
+                    // timeout nobody asked for
+                    if tokio::time::Instant::now() + delay >= deadline {
+                        return Err(budget_exhausted(self.budget, &failure));
+                    }
+                    // The URL may carry userinfo credentials, never log it raw
                     tracing::warn!(
+                        url = %redact_url(url),
                         attempt = attempt + 1,
                         backoff_ms = %delay.as_millis(),
                         error = %failure,
@@ -215,77 +424,54 @@ impl Fetcher {
         url: &str,
         headers: &std::collections::BTreeMap<String, String>,
         family: IpFamily,
+        deadline: tokio::time::Instant,
     ) -> Result<FetchedPayload, FetchFailure> {
-        // Redirects are followed manually (up to MAX_REDIRECTS hops) because
-        // every hop must pass the full SSRF vetting again, an automatic
-        // redirect policy would let a public URL bounce the client into a
-        // private or metadata address. `build_client` therefore pins
-        // `Policy::none()`; see the note there.
+        // Redirects are followed manually (up to MAX_REDIRECTS hops)
+        // because every hop must pass the full SSRF vetting again; an
+        // automatic redirect policy would let a public URL bounce the
+        // client into a private or metadata address. `build_client`
+        // therefore pins `Policy::none()`; see the note there
         let mut current = url.to_string();
         // Source-configured headers may carry subscription secrets, and
         // reqwest only strips the standardized ones (`Authorization`,
-        // `Cookie`, …) across a redirect. They stay scoped to the origin the
-        // admin configured, so a redirect to a collector harvests nothing.
+        // `Cookie`, …) across a redirect. They stay scoped to the origin
+        // the admin configured, so a redirect to a collector harvests
+        // nothing
         let configured_origin = Url::parse(url).ok().map(|parsed| origin_of(&parsed));
+        // Set when a hop had to withhold the source headers because the
+        // redirect left the configured origin. Carried into the failure so
+        // the operator sees why the request looked anonymous to the target
+        let mut withheld: Option<&'static str> = None;
         for _hop in 0..=MAX_REDIRECTS {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(budget_exhausted(
+                    self.budget,
+                    &FetchFailure::Network {
+                        message: "no time left in the fetch budget".to_string(),
+                        permanent: false,
+                        attempts: 1,
+                    },
+                ));
+            }
             if current.len() > MAX_URL_LEN {
-                return Err(FetchFailure::HttpClient { status: 414 });
+                return Err(FetchFailure::http_client_why(
+                    414,
+                    Some(&format!(
+                        "URL grew past {MAX_URL_LEN} bytes after redirects"
+                    )),
+                ));
             }
-            let parsed = Url::parse(&current).map_err(|e| FetchFailure::Network {
-                message: format!("invalid URL: {e}"),
-                permanent: true,
-            })?;
-            match parsed.scheme() {
-                "http" | "https" => {}
-                other => {
-                    return Err(FetchFailure::Network {
-                        message: format!("unsupported scheme: {other}"),
-                        permanent: true,
-                    });
-                }
-            }
-
-            // SSRF: resolve the host ourselves, vet every address, then pin
-            // the chosen one so reqwest cannot be re-resolved (DNS
-            // rebinding) to a different address between check and connect.
-            let host = parsed.host_str().ok_or_else(|| FetchFailure::Network {
-                message: "URL has no host".to_string(),
-                permanent: true,
-            })?;
-            let pinned = self.resolve_and_vet(host, family).await.map_err(|e| {
-                // The URL may carry userinfo credentials, never log it raw.
-                tracing::warn!(url = %redact_url(&current), reason = %e, "SSRF protection blocked the fetch");
-                FetchFailure::HttpClient { status: 403 }
-            })?;
-            let port = parsed
-                .port_or_known_default()
-                .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
-
-            let client = self
-                .build_client(host, SocketAddr::new(pinned, port))
-                .map_err(|e| FetchFailure::Network {
-                    message: redacted_request_error(&e),
-                    permanent: false,
-                })?;
-            let mut request = client.get(parsed.clone());
-            let same_origin = configured_origin
-                .as_ref()
-                .is_some_and(|origin| *origin == origin_of(&parsed));
-            if same_origin {
-                for (name, value) in headers {
-                    request = request.header(name.as_str(), value.as_str());
-                }
-            } else if !headers.is_empty() {
-                tracing::warn!(
-                    url = %redact_url(&current),
-                    "redirect left the configured origin, source headers withheld"
-                );
-            }
-
-            let response = request.send().await.map_err(|e| FetchFailure::Network {
-                message: redacted_request_error(&e),
-                permanent: false,
-            })?;
+            let hop = self.vet_hop(&current, family).await?;
+            let response = self
+                .send_hop(
+                    &current,
+                    &hop,
+                    headers,
+                    configured_origin.as_ref(),
+                    &mut withheld,
+                    deadline,
+                )
+                .await?;
             let status = response.status().as_u16();
 
             if (300..400).contains(&status) {
@@ -293,112 +479,194 @@ impl Fetcher {
                     .headers()
                     .get(reqwest::header::LOCATION)
                     .and_then(|v| v.to_str().ok())
-                    .ok_or(FetchFailure::HttpClient { status })?;
-                current = parsed
+                    .ok_or_else(|| FetchFailure::http_client_why(status, withheld))?;
+                current = hop
+                    .parsed
                     .join(location)
-                    .map_err(|_| FetchFailure::HttpClient { status })?
+                    .map_err(|_| FetchFailure::http_client_why(status, withheld))?
                     .to_string();
                 continue;
             }
 
+            // 408 (request timeout) and 429 (throttling) are 4xx by class
+            // but transient by nature: the server itself says "try again",
+            // so they are retried like the 5xx and journaled as
+            // `http_server` (the class is the journal's coarse grouping,
+            // not a retry verdict, [`FetchFailure::is_recoverable`] is)
             if status >= 500 || status == 408 || status == 429 {
-                return Err(FetchFailure::HttpServer { status });
+                return Err(FetchFailure::HttpServer {
+                    status,
+                    attempts: 1,
+                });
             }
             if !(200..300).contains(&status) {
-                return Err(FetchFailure::HttpClient { status });
+                return Err(FetchFailure::http_client_why(status, withheld));
             }
 
-            // Stream the body with a hard cap (decompression-bomb guard).
+            // Stream the body with a hard cap (decompression-bomb guard)
             let limit = self.config.max_response_bytes;
-            let mut body: Vec<u8> = Vec::new();
-            let mut stream = response;
-            while let Some(chunk) = stream.chunk().await.map_err(|e| FetchFailure::Network {
-                message: redacted_request_error(&e),
-                permanent: false,
-            })? {
-                if body.len() as u64 + chunk.len() as u64 > limit {
-                    return Err(FetchFailure::ResponseTooLarge { limit });
-                }
-                body.extend_from_slice(&chunk);
-            }
+            let body = stream_body(response, limit).await?;
             let bytes = body.len() as u64;
             return Ok(FetchedPayload {
                 http_status: status,
                 bytes,
                 body,
+                attempts: 1,
             });
         }
         // Redirect chain longer than MAX_REDIRECTS, a persistent server
-        // misconfiguration, reported as 508 Loop Detected.
-        Err(FetchFailure::HttpClient { status: 508 })
+        // misconfiguration, reported as 508 Loop Detected
+        Err(FetchFailure::http_client_why(
+            508,
+            Some(&format!("redirect chain longer than {MAX_REDIRECTS} hops")),
+        ))
     }
 
-    /// Resolve a host and vet all addresses. Returns the address to connect
-    /// to, constrained to `family` (first IPv4 when available for `Any`).
-    /// IP literals skip DNS.
-    async fn resolve_and_vet(&self, host: &str, family: IpFamily) -> Result<IpAddr, SsrfRejection> {
-        vet_host(host, self.allow_private_urls, family, self.dns_timeout).await
-    }
-}
-
-/// Query-parameter names whose values count as credentials. Matched as
-/// case-insensitive substrings, so `token`, `Token`, `api_key`,
-/// `AUTH_TOKEN`… all hit; a false positive merely masks a harmless value,
-/// a false negative would leak one. Subscription URLs carry their secret
-/// as a query parameter (`?token=…`) exactly the way source headers may
-/// carry one, and unlike the panel (which shows the source URL to the
-/// authenticated admin) tracing output and persisted error text land in
-/// stdout/journald and any log shipper.
-const SENSITIVE_QUERY_PARAMS: [&str; 5] = ["token", "key", "auth", "secret", "pass"];
-
-/// Whether a query-parameter name looks credential-bearing (see
-/// [`SENSITIVE_QUERY_PARAMS`]).
-fn is_sensitive_param(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    SENSITIVE_QUERY_PARAMS
-        .iter()
-        .any(|stem| lower.contains(stem))
-}
-
-/// Strip userinfo (`user:pass@`) and mask the value of every
-/// credential-bearing query pair from a URL string. Applied on every path
-/// where a URL, or an error text embedding one, reaches the tracing log,
-/// `fetch_log` or `sources.last_error`.
-fn redact_url(url: &str) -> String {
-    match Url::parse(url) {
-        Ok(mut parsed) => {
-            let _ = parsed.set_username("");
-            let _ = parsed.set_password(None);
-            if let Some(query) = parsed.query() {
-                parsed.set_query(Some(&redact_query(query)));
+    /// Parse and vet one hop of the redirect chain: the URL is parsed, the
+    /// scheme is checked, and the host is resolved with every resolved
+    /// address vetted against the SSRF policy. The picked connect address
+    /// is what [`Self::send_hop`] pins into the request client, so nothing
+    /// between this check and the connect can move the connection
+    /// elsewhere (DNS rebinding).
+    async fn vet_hop(&self, current: &str, family: IpFamily) -> Result<VettedHop, FetchFailure> {
+        let parsed = Url::parse(current).map_err(|e| FetchFailure::Network {
+            message: format!("invalid URL: {e}"),
+            permanent: true,
+            attempts: 1,
+        })?;
+        match parsed.scheme() {
+            "http" | "https" => {}
+            other => {
+                return Err(FetchFailure::Network {
+                    message: format!("unsupported scheme: {other}"),
+                    permanent: true,
+                    attempts: 1,
+                });
             }
-            parsed.to_string()
         }
-        // Not a URL (the error text embedded something else), nothing to leak.
-        Err(_) => url.to_string(),
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| FetchFailure::Network {
+                message: "URL has no host".to_string(),
+                permanent: true,
+                attempts: 1,
+            })?
+            .to_string();
+        let pinned = self
+            .resolver
+            .resolve_and_vet(&host, family)
+            .await
+            .map_err(|e| {
+                // The URL may carry userinfo credentials, never log it raw
+                tracing::warn!(url = %redact_url(current), reason = %e, "SSRF protection blocked the fetch");
+                FetchFailure::http_client_why(403, Some("SSRF policy blocked the resolved address"))
+            })?;
+        let port = parsed
+            .port_or_known_default()
+            .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
+        Ok(VettedHop {
+            parsed,
+            host,
+            addr: SocketAddr::new(pinned, port),
+        })
+    }
+
+    /// Build the pinned client for a vetted hop and send the request.
+    /// The source-configured headers are applied only while the hop is on
+    /// the origin the admin configured; a redirect that left it marks
+    /// `withheld`, so the failures of this chain carry the reason the
+    /// request looked anonymous to the target.
+    async fn send_hop(
+        &self,
+        current: &str,
+        hop: &VettedHop,
+        headers: &std::collections::BTreeMap<String, String>,
+        configured_origin: Option<&(String, String, u16)>,
+        withheld: &mut Option<&'static str>,
+        deadline: tokio::time::Instant,
+    ) -> Result<reqwest::Response, FetchFailure> {
+        let client = self
+            .build_client(&hop.host, hop.addr, deadline)
+            .map_err(|e| FetchFailure::Network {
+                message: redacted_request_error(&e),
+                permanent: false,
+                attempts: 1,
+            })?;
+        let mut request = client.get(hop.parsed.clone());
+        let same_origin = configured_origin.is_some_and(|origin| *origin == origin_of(&hop.parsed));
+        if same_origin {
+            for (name, value) in headers {
+                request = request.header(name.as_str(), value.as_str());
+            }
+        } else if !headers.is_empty() {
+            *withheld = Some("headers withheld: redirect left the configured origin");
+            tracing::warn!(
+                url = %redact_url(current),
+                "redirect left the configured origin, source headers withheld"
+            );
+        }
+        request.send().await.map_err(|e| FetchFailure::Network {
+            message: redacted_request_error(&e),
+            permanent: false,
+            attempts: 1,
+        })
     }
 }
 
-/// Mask the value of every credential-bearing pair of a raw query string,
-/// keeping the harmless pairs verbatim; they are the diagnostics. The
-/// raw string is edited in place rather than round-tripped through
-/// `query_pairs_mut`, whose form-encoding would rewrite benign values
-/// (`%20` → `+`) while "fixing" them.
-fn redact_query(query: &str) -> String {
-    query
-        .split('&')
-        .map(|pair| match pair.split_once('=') {
-            // A bare name (`?token` without `=`) carries no value to leak.
-            Some((name, _)) if is_sensitive_param(name) => format!("{name}=[redacted]"),
-            _ => pair.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join("&")
+/// One hop of the redirect chain, vetted and ready to dial.
+struct VettedHop {
+    parsed: Url,
+    host: String,
+    addr: SocketAddr,
 }
 
-/// Scheme + host + effective port, the scope source headers are confined to.
-/// A redirect that changes any of the three is a different origin, even when
-/// only the port moved, the pinned DNS override does not constrain the port.
+/// Stream the response body with a hard cap (decompression-bomb guard):
+/// the cap counts the bytes the decompressed stream hands over, so a body
+/// that is tiny on the wire and huge after decompression is refused
+/// instead of buffered to completion.
+async fn stream_body(mut response: reqwest::Response, limit: u64) -> Result<Vec<u8>, FetchFailure> {
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| FetchFailure::Network {
+        message: redacted_request_error(&e),
+        permanent: false,
+        attempts: 1,
+    })? {
+        if body.len() as u64 + chunk.len() as u64 > limit {
+            return Err(FetchFailure::ResponseTooLarge { limit, attempts: 1 });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// The failure reported when a fetch ran out of its wall-clock budget. The
+/// cause of the last failure is kept: the budget is what stopped the
+/// retrying, not what went wrong.
+fn budget_exhausted(budget: Duration, cause: &FetchFailure) -> FetchFailure {
+    FetchFailure::Network {
+        message: format!(
+            "fetch budget of {} exhausted ({cause})",
+            format_budget(budget)
+        ),
+        permanent: false,
+        attempts: 1,
+    }
+}
+
+/// The budget as it reads in a message: seconds when it is a whole
+/// number of them, milliseconds otherwise.
+fn format_budget(budget: Duration) -> String {
+    if budget.as_secs() > 0 {
+        format!("{}s", budget.as_secs())
+    } else {
+        format!("{}ms", budget.as_millis())
+    }
+}
+
+/// Scheme + host + effective port, the scope source headers are confined
+/// to. A redirect that changes any of the three is a different origin,
+/// even when only the port moved: the pinned DNS override does not
+/// constrain the port.
 fn origin_of(url: &Url) -> (String, String, u16) {
     let port = url
         .port_or_known_default()
@@ -410,18 +678,26 @@ fn origin_of(url: &Url) -> (String, String, u16) {
     )
 }
 
-/// Display text of a reqwest error with the embedded URL redacted:
-/// reqwest appends ` for url (<url>)`, userinfo included.
-fn redacted_request_error(error: &reqwest::Error) -> String {
-    match error.url() {
-        Some(url) => error
-            .to_string()
-            .replace(url.as_str(), &redact_url(url.as_str())),
-        None => error.to_string(),
+/// Display text of a reqwest error with the embedded URL redacted (reqwest
+/// appends ` for url (<url>)`, userinfo included). The tail is replaced
+/// rather than the URL text inside it: reqwest does not always print the
+/// URL exactly as built, and a substitution that misses leaves the raw
+/// credentials in the message.
+pub(crate) fn redacted_request_error(error: &reqwest::Error) -> String {
+    let text = error.to_string();
+    let Some(url) = error.url() else {
+        return text;
+    };
+    let redacted = redact_url(url.as_str());
+    if let Some(idx) = text.find(" for url (") {
+        return format!("{} for url ({redacted})", &text[..idx]);
     }
+    if text.contains(url.as_str()) {
+        return text.replace(url.as_str(), &redacted);
+    }
+    text
 }
 
-/// Whether `ip` belongs to the requested family (`Any` matches both).
 fn family_matches(ip: IpAddr, family: IpFamily) -> bool {
     match family {
         IpFamily::Any => true,
@@ -445,11 +721,11 @@ pub(crate) use fumox_core::ssrf::pick_vetted as pick_address;
 
 /// Resolve a host and vet every address against the SSRF policy, then pick
 /// the connect address constrained to `family`. Shared by the fetch path
-/// and the save-time check ([`vet_url`]).
+/// and the save-time check ([`vet_url_with_policy`]).
 ///
 /// `dns_timeout` is the operator-supplied upper bound for the async DNS
-/// resolution step. A hostile resolver can otherwise pin the runtime
-/// worker for the OS resolver's default timeout (~30 s+).
+/// resolution: a hostile resolver can otherwise pin the runtime worker
+/// for the OS resolver's default timeout (~30 s+).
 pub async fn vet_host(
     host: &str,
     allow_private_urls: bool,
@@ -458,7 +734,7 @@ pub async fn vet_host(
 ) -> Result<IpAddr, SsrfRejection> {
     let addrs: Vec<IpAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
         // The literal fixes the family; a source pinned to the other one
-        // can never reach it.
+        // can never reach it
         if !family_matches(ip, family) {
             return Err(SsrfRejection {
                 reason: format!(
@@ -466,13 +742,18 @@ pub async fn vet_host(
                     if ip.is_ipv4() { "IPv4" } else { "IPv6" },
                     family_label(family)
                 ),
+                kind: SsrfRejectionKind::Policy,
             });
         }
         vec![ip]
     } else {
+        // The name did not resolve: the target is unknown, not refused
         let lookup = fumox_core::ssrf::lookup_with_timeout(host, dns_timeout)
             .await
-            .map_err(|e| SsrfRejection { reason: e })?;
+            .map_err(|e| SsrfRejection {
+                reason: e,
+                kind: SsrfRejectionKind::Transient,
+            })?;
         let addrs: Vec<IpAddr> = lookup
             .into_iter()
             .filter(|ip| family_matches(*ip, family))
@@ -480,6 +761,7 @@ pub async fn vet_host(
         if addrs.is_empty() {
             return Err(SsrfRejection {
                 reason: format!("no {} addresses for {host}", family_label(family)),
+                kind: SsrfRejectionKind::Transient,
             });
         }
         addrs
@@ -487,147 +769,124 @@ pub async fn vet_host(
     for ip in &addrs {
         check_ip(*ip, allow_private_urls).map_err(|reason| SsrfRejection {
             reason: format!("{host} -> {ip}: {reason}"),
+            kind: SsrfRejectionKind::Policy,
         })?;
     }
     pick_address(&addrs, family).ok_or_else(|| SsrfRejection {
         reason: format!("no {} addresses for {host}", family_label(family)),
+        kind: SsrfRejectionKind::Transient,
     })
 }
 
-/// A static URL-validation problem: a catalog key plus positional `{0}`,
-/// `{1}`… arguments. The admin layer renders it with `Lang::t_args` in the
-/// panel language; embedded diagnostics (URL-parser and SSRF-rejection
-/// details) stay technical English, only the sentence around them is
-/// localized.
+/// A static URL-validation problem, typed so this layer stays free of
+/// i18n concerns: the admin layer maps each variant onto its `val.url_*`
+/// catalog key and renders it with `Lang::t_args` in the panel language;
+/// embedded diagnostics stay technical English.
 #[derive(Debug, Clone)]
-pub struct UrlIssue {
-    /// Catalog key (`val.url_*` section of `locales/*.toml`).
-    pub key: &'static str,
-    /// Positional arguments: limits, offending values, technical details.
-    pub args: Vec<String>,
+pub enum UrlProblem {
+    /// The URL is longer than the limit (the argument, in characters).
+    TooLong(usize),
+    /// The URL is malformed; the argument is the parser's message.
+    Invalid(String),
+    /// The URL uses a scheme other than http/https (the argument).
+    Scheme(String),
+    /// The URL has no host.
+    NoHost,
+    /// SSRF protection refused the target: the reason plus whether the
+    /// refusal is a property of the address (policy) or of this moment
+    /// (the name did not resolve).
+    Ssrf {
+        reason: String,
+        kind: SsrfRejectionKind,
+    },
+}
+
+impl UrlProblem {
+    /// Whether the problem is a property of the URL itself, so a caller
+    /// that retries gets the same answer. A transient SSRF rejection says
+    /// nothing about the target and the fetch path re-checks it on every
+    /// request.
+    pub fn is_permanent(&self) -> bool {
+        !matches!(
+            self,
+            UrlProblem::Ssrf {
+                kind: SsrfRejectionKind::Transient,
+                ..
+            }
+        )
+    }
 }
 
 /// Static URL validation applied when a source is saved.
 ///
 /// The DNS-level SSRF vetting happens at fetch time (addresses can change
 /// between save and fetch), but scheme, length and host shape are checked
-/// up front so that obviously bad URLs never reach the scheduler.
-pub fn validate_url(url: &str) -> Result<(), UrlIssue> {
+/// up front so obviously bad URLs never reach the scheduler. The parsed
+/// [`Url`] comes back with the verdict, so a caller that vetts the host
+/// next does not parse the same string a second time.
+pub fn validate_url(url: &str) -> Result<Url, UrlProblem> {
     if url.len() > MAX_URL_LEN {
-        return Err(UrlIssue {
-            key: "val.url_too_long",
-            args: vec![MAX_URL_LEN.to_string()],
-        });
+        return Err(UrlProblem::TooLong(MAX_URL_LEN));
     }
-    let parsed = Url::parse(url).map_err(|e| UrlIssue {
-        key: "val.url_invalid",
-        args: vec![e.to_string()],
-    })?;
+    let parsed = Url::parse(url).map_err(|e| UrlProblem::Invalid(e.to_string()))?;
     match parsed.scheme() {
         "http" | "https" => {}
-        other => {
-            return Err(UrlIssue {
-                key: "val.url_scheme",
-                args: vec![other.to_string()],
-            });
-        }
+        other => return Err(UrlProblem::Scheme(other.to_string())),
     }
     if parsed.host_str().is_none() {
-        return Err(UrlIssue {
-            key: "val.url_no_host",
-            args: Vec::new(),
-        });
+        return Err(UrlProblem::NoHost);
     }
-    Ok(())
+    Ok(parsed)
 }
 
-/// Save-time SSRF check: static validation plus DNS
-/// resolution and address vetting. The fetch path re-vets on every request
-/// to defend against DNS rebinding, so a failure here is fast feedback for
-/// the form, not the last line of defense. Skips DNS when private URLs are
-/// allowed (nothing to reject). `family` is the source's effective IP
-/// family (after resolving `None` against `[fetch] ip_family`), so the form
-/// flags hosts that can never be reached under the strict constraint.
-pub async fn vet_url(
+/// Save-time SSRF check: static validation plus DNS resolution and
+/// address vetting. The fetch path re-vets on every request to defend
+/// against DNS rebinding, so a failure here is fast feedback for the
+/// form, not the last line of defense. The DNS vetting still runs under
+/// `allow_private = true`: `check_ip` passes every address, but the
+/// family checks stay in force, so the form flags a host that can never
+/// be reached under the source's effective IP family.
+///
+/// The failure carries its kind ([`UrlProblem::is_permanent`]): a caller
+/// that may treat an unresolvable name as a warning (the import path)
+/// reads that instead of parsing the message.
+pub async fn vet_url_with_policy(
     url: &str,
     allow_private_urls: bool,
     family: IpFamily,
     dns_timeout: Duration,
-) -> Result<(), UrlIssue> {
-    validate_url(url)?;
-    if allow_private_urls {
-        return Ok(());
-    }
-    let parsed = Url::parse(url).map_err(|e| UrlIssue {
-        key: "val.url_invalid",
-        args: vec![e.to_string()],
-    })?;
-    let host = parsed.host_str().ok_or(UrlIssue {
-        key: "val.url_no_host",
-        args: Vec::new(),
-    })?;
-    vet_host(host, false, family, dns_timeout)
+) -> Result<(), UrlProblem> {
+    let parsed = validate_url(url)?;
+    let host = parsed.host_str().ok_or(UrlProblem::NoHost)?;
+    vet_host(host, allow_private_urls, family, dns_timeout)
         .await
         .map(|_| ())
-        .map_err(|e| UrlIssue {
-            key: "val.url_ssrf",
-            args: vec![e.reason],
+        .map_err(|e| UrlProblem::Ssrf {
+            reason: e.reason,
+            kind: e.kind,
         })
 }
 
-/// Vet a single IP address against the SSRF policy.
-///
-/// With `allow_private_urls = false` the following are rejected: loopback,
-/// RFC 1918 private space, link-local (incl. the `169.254.169.254` cloud
-/// metadata endpoint), CGNAT, unspecified, broadcast and benchmark ranges,
-/// plus their IPv6 equivalents and IPv4-mapped IPv6 addresses. The policy
-/// itself lives in `fumox-core` so the probe daemon applies the identical
-/// blocklist to its dial targets.
+/// Vet a single IP address against the SSRF policy. A decorated form of
+/// `fumox_core::ssrf::vet_addr`: the blocklist lives in `fumox-core` so
+/// the probe daemon applies the identical policy to its dial targets.
+/// With `allow_private = false` the rejected set is the one the core
+/// policy documents (loopback, RFC 1918, link-local incl. the cloud
+/// metadata endpoint, CGNAT, the reserved, benchmark and TEST-NET ranges,
+/// and every IPv6 transition form).
 pub fn check_ip(ip: IpAddr, allow_private: bool) -> Result<(), String> {
-    fumox_core::ssrf::check_ip(ip, allow_private)
+    fumox_core::ssrf::vet_addr(ip, allow_private)
+        .map(|_| ())
+        .map_err(|reason| reason.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::Arc;
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
-    }
-
-    #[test]
-    fn redact_url_strips_userinfo_and_secret_query_values() {
-        assert_eq!(
-            redact_url("https://user:pass@example.com/sub?a=1"),
-            "https://example.com/sub?a=1"
-        );
-        assert_eq!(
-            redact_url("http://user@example.com/"),
-            "http://example.com/"
-        );
-        // Without userinfo the URL is untouched; non-URLs pass through.
-        assert_eq!(redact_url("https://example.com/"), "https://example.com/");
-        assert_eq!(redact_url("not a url"), "not a url");
-
-        // Credential-bearing query pairs are masked, benign pairs survive:
-        // the query is where a subscription token travels, and the
-        // redacted URL reaches tracing output and fetch_log verbatim.
-        assert_eq!(
-            redact_url("https://example.com/sub?token=SECRET&page=2"),
-            "https://example.com/sub?token=[redacted]&page=2"
-        );
-        // Case-insensitive, and the stem match covers compound names.
-        assert_eq!(
-            redact_url("https://example.com/sub?API_KEY=x&ok=1"),
-            "https://example.com/sub?API_KEY=[redacted]&ok=1"
-        );
-        // A bare name carries no value, so it survives untouched.
-        assert_eq!(
-            redact_url("https://example.com/sub?token&ok=1"),
-            "https://example.com/sub?token&ok=1"
-        );
     }
 
     #[test]
@@ -636,7 +895,7 @@ mod tests {
         assert_eq!(fetcher.backoff_delay(0), Duration::from_millis(500));
         assert_eq!(fetcher.backoff_delay(1), Duration::from_millis(1000));
         // An absurd max_retries must saturate into the cap, not overflow
-        // (debug builds would panic on the raw 2u64.pow).
+        // (debug builds panic on the raw 2u64.pow)
         assert_eq!(fetcher.backoff_delay(100), Duration::from_secs(60));
 
         let huge = FetchConfig {
@@ -647,56 +906,27 @@ mod tests {
         assert_eq!(fetcher.backoff_delay(0), Duration::from_secs(60));
     }
 
+    /// The server-side gate is a decorated form of the core policy: the
+    /// blocklist is not forked here; the range coverage itself is pinned
+    /// by the core suite, not duplicated.
     #[test]
-    fn public_ips_are_allowed() {
-        for addr in [
-            "8.8.8.8",
-            "1.1.1.1",
-            "93.184.216.34",
-            "2606:4700:4700::1111",
-        ] {
-            assert!(check_ip(ip(addr), false).is_ok(), "{addr} must pass");
-        }
-    }
-
-    #[test]
-    fn private_ranges_are_blocked() {
+    fn check_ip_is_the_decorated_core_policy() {
         for addr in [
             "127.0.0.1",
-            "10.0.0.1",
-            "172.16.0.1",
-            "172.31.255.255",
-            "192.168.1.1",
             "169.254.169.254",
-            "169.254.1.1",
-            "0.0.0.0",
-            "100.64.0.1",
-            "100.127.255.255",
-            "198.18.0.1",
-            "192.0.0.1",
-            "255.255.255.255",
-            "::1",
-            "::",
-            "fe80::1",
-            "fd00::1",
-            "::ffff:127.0.0.1",
-            "::ffff:192.168.0.1",
+            "8.8.8.8",
+            "2606:4700:4700::1111",
         ] {
-            assert!(check_ip(ip(addr), false).is_err(), "{addr} must be blocked");
+            assert_eq!(
+                check_ip(ip(addr), false).is_ok(),
+                fumox_core::ssrf::vet_addr(ip(addr), false).is_ok(),
+                "{addr} verdict must match the core policy"
+            );
         }
-    }
-
-    #[test]
-    fn allow_private_flag_disables_checks() {
+        // The allow flag is passed through unchanged
         assert!(check_ip(ip("127.0.0.1"), true).is_ok());
-        assert!(check_ip(ip("169.254.169.254"), true).is_ok());
-    }
-
-    #[test]
-    fn cgnat_boundary_values() {
-        // 100.64.0.0/10 spans 100.64.0.0 – 100.127.255.255.
-        assert!(check_ip(ip("100.63.255.255"), false).is_ok());
-        assert!(check_ip(ip("100.128.0.0"), false).is_ok());
+        let reason = check_ip(ip("169.254.169.254"), false).unwrap_err();
+        assert!(reason.contains("link-local"), "{reason}");
     }
 
     #[test]
@@ -704,63 +934,79 @@ mod tests {
         assert_eq!(
             FetchFailure::Network {
                 message: "x".into(),
-                permanent: false
+                permanent: false,
+                attempts: 1,
             }
             .error_class(),
             ErrorClass::Network
         );
         assert_eq!(
-            FetchFailure::HttpServer { status: 503 }.error_class(),
+            FetchFailure::HttpServer {
+                status: 503,
+                attempts: 1
+            }
+            .error_class(),
             ErrorClass::HttpServer
         );
         assert_eq!(
-            FetchFailure::HttpClient { status: 404 }.error_class(),
+            FetchFailure::http_client_why(404, None).error_class(),
             ErrorClass::HttpClient
         );
         assert_eq!(
-            FetchFailure::ResponseTooLarge { limit: 10 }.error_class(),
+            FetchFailure::ResponseTooLarge {
+                limit: 10,
+                attempts: 1
+            }
+            .error_class(),
             ErrorClass::HttpServer
         );
         // A body over the cap and a malformed URL fail identically on every
-        // attempt, so neither is retried; a real network fault still is.
-        assert!(!FetchFailure::ResponseTooLarge { limit: 10 }.is_recoverable());
+        // attempt, so neither is retried; a real network fault still is
+        assert!(
+            !FetchFailure::ResponseTooLarge {
+                limit: 10,
+                attempts: 1
+            }
+            .is_recoverable()
+        );
         assert!(
             !FetchFailure::Network {
                 message: "x".into(),
-                permanent: true
+                permanent: true,
+                attempts: 1,
             }
             .is_recoverable()
         );
         assert!(
             FetchFailure::Network {
                 message: "x".into(),
-                permanent: false
+                permanent: false,
+                attempts: 1,
             }
             .is_recoverable()
         );
-        assert!(FetchFailure::HttpServer { status: 500 }.is_recoverable());
-        assert!(!FetchFailure::HttpClient { status: 404 }.is_recoverable());
+        assert!(
+            FetchFailure::HttpServer {
+                status: 500,
+                attempts: 1
+            }
+            .is_recoverable()
+        );
+        assert!(!FetchFailure::http_client_why(404, None).is_recoverable());
         assert_eq!(
-            FetchFailure::HttpClient { status: 404 }.http_status(),
+            FetchFailure::http_client_why(404, None).http_status(),
             Some(404)
         );
     }
 
     #[test]
     fn url_validation() {
-        assert!(validate_url("https://example.com/sub").is_ok());
+        let parsed = validate_url("https://example.com/sub").unwrap();
+        assert_eq!(parsed.host_str(), Some("example.com"));
         assert!(validate_url("http://example.com").is_ok());
         assert!(validate_url("ftp://example.com").is_err());
         assert!(validate_url("not a url").is_err());
         assert!(validate_url(&format!("https://example.com/{}", "x".repeat(3000))).is_err());
-    }
-
-    #[test]
-    fn ipv4_helpers_covered_ranges() {
-        // Sanity on the std helpers we rely on.
-        assert!(Ipv4Addr::new(127, 0, 0, 1).is_loopback());
-        assert!(Ipv4Addr::new(169, 254, 169, 254).is_link_local());
-        assert!(Ipv6Addr::LOCALHOST.is_loopback());
     }
 
     #[test]
@@ -769,13 +1015,13 @@ mod tests {
         let v4_only = [ip("203.0.113.10")];
         let v6_only = [ip("2001:db8::1")];
 
-        // Any: first IPv4 wins, IPv6 fallback (historical behavior).
+        // Any: first IPv4 wins, IPv6 fallback
         assert_eq!(pick_address(&both, IpFamily::Any), Some(ip("203.0.113.10")));
         assert_eq!(
             pick_address(&v6_only, IpFamily::Any),
             Some(ip("2001:db8::1"))
         );
-        // Strict families pick their own address and never the other one.
+        // Strict families pick their own address and never the other one
         assert_eq!(
             pick_address(&both, IpFamily::Ipv4),
             Some(ip("203.0.113.10"))
@@ -788,9 +1034,8 @@ mod tests {
 
     #[tokio::test]
     async fn literal_ip_of_the_wrong_family_is_rejected() {
-        // A private URL would normally be vetted with allow_private=false,
-        // but the family check fires before the private-range check either
-        // way; use public test-net addresses to exercise both orders.
+        // The family check fires before the private-range check either
+        // way; use public test-net addresses to exercise both orders
         let v4 = vet_host("203.0.113.10", true, IpFamily::Ipv6, Duration::from_secs(5))
             .await
             .unwrap_err();
@@ -799,7 +1044,6 @@ mod tests {
             .await
             .unwrap_err();
         assert!(v6.reason.contains("IPv6"), "{}", v6.reason);
-        // The matching family passes.
         assert!(
             vet_host("2001:db8::1", true, IpFamily::Ipv6, Duration::from_secs(5))
                 .await
@@ -812,7 +1056,7 @@ mod tests {
         // On macOS the OS resolver short-circuits `.invalid` synchronously
         // with a "DNS resolution failed" error; on glibc with a hostile
         // resolver the wrapper returns "timed out". Both prove the call
-        // returns quickly under the operator's `dns_timeout` knob.
+        // returns quickly under the operator's `dns_timeout` knob
         let rejection = vet_host(
             "this-host-does-not-exist.invalid",
             false,
@@ -830,44 +1074,12 @@ mod tests {
     }
 
     /// Minimal HTTP/1.1 responder on 127.0.0.1; serves any number of
-    /// requests while the test runtime lives.
-    async fn spawn_v4_listener() -> std::net::SocketAddr {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut buf = [0u8; 1024];
-                let _ = sock.read(&mut buf).await;
-                let _ = sock
-                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
-                    .await;
-            }
-        });
-        addr
-    }
-
-    /// Responder that answers every request with `302 Location: <target>`.
-    async fn spawn_redirector(target: String) -> std::net::SocketAddr {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut buf = [0u8; 1024];
-                let _ = sock.read(&mut buf).await;
-                let response = format!(
-                    "HTTP/1.1 302 Found\r\nLocation: {target}\r\ncontent-length: 0\r\n\r\n"
-                );
-                let _ = sock.write_all(response.as_bytes()).await;
-            }
-        });
-        addr
-    }
-
-    /// Responder that echoes back which of the request's headers it saw,
-    /// so a test can assert what survived a redirect.
-    async fn spawn_header_echo() -> std::net::SocketAddr {
+    /// requests while the test runtime lives. One shape for every test
+    /// endpoint: `make` builds each response from the request bytes it
+    /// receives.
+    async fn spawn_responder(
+        make: impl Fn(&[u8]) -> Vec<u8> + Send + 'static,
+    ) -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -875,31 +1087,55 @@ mod tests {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let mut buf = [0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
-                let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
-                let body = if request.contains("x-subscription-token:") {
-                    "LEAKED"
-                } else {
-                    "clean"
-                };
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = sock.write_all(response.as_bytes()).await;
+                let response = make(&buf[..n]);
+                let _ = sock.write_all(&response).await;
             }
         });
         addr
     }
 
-    /// The manual redirect loop must actually observe each hop, so that
-    /// `resolve_and_vet` runs against the *target* of every redirect. reqwest
-    /// following redirects itself would hide the hop and let a vetted public
-    /// source bounce the fetch into a private address.
+    async fn spawn_v4_listener() -> std::net::SocketAddr {
+        spawn_responder(|_| b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok".to_vec()).await
+    }
+
+    /// Responder that answers every request with `302 Location: <target>`.
+    async fn spawn_redirector(target: String) -> std::net::SocketAddr {
+        spawn_responder(move |_| {
+            format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\ncontent-length: 0\r\n\r\n")
+                .into_bytes()
+        })
+        .await
+    }
+
+    /// Responder that echoes back whether it saw a subscription token
+    /// header, so a test can assert what survived a redirect.
+    async fn spawn_header_echo() -> std::net::SocketAddr {
+        spawn_responder(|request| {
+            let request = String::from_utf8_lossy(request).to_ascii_lowercase();
+            let body = if request.contains("x-subscription-token:") {
+                "LEAKED"
+            } else {
+                "clean"
+            };
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        })
+        .await
+    }
+
+    /// The manual redirect loop follows the redirect itself: a strict
+    /// fetcher refuses the private first hop before any redirect is
+    /// seen, and a lenient one walks the chain and comes back with the
+    /// body of the target. The per-hop re-vetting of the *target* is
+    /// covered by [`every_redirect_hop_is_vetted_again`].
     #[tokio::test]
     async fn a_redirect_into_a_private_address_is_blocked() {
         let internal = spawn_v4_listener().await;
         // The source itself is vetted with allow_private=true (it is a
-        // loopback listener in the test), but the hop is re-vetted strictly.
+        // loopback listener in the test), but the hop is re-vetted strictly
         let redirector = spawn_redirector(format!("http://{internal}/meta-data")).await;
 
         let strict = Fetcher::new(FetchConfig::default(), false, Duration::from_secs(5));
@@ -912,13 +1148,12 @@ mod tests {
             .await
             .unwrap_err();
         // The very first hop is already private here, so vetting rejects it
-        // before any redirect, assert the class, then prove the hop itself
-        // is seen by a lenient fetcher below.
+        // before any redirect
         assert_eq!(err.error_class(), ErrorClass::HttpClient);
         assert!(!err.is_recoverable());
 
-        // With private URLs allowed the same chain succeeds, which proves the
-        // loop followed the redirect manually rather than erroring out.
+        // With private URLs allowed the same chain succeeds, which proves
+        // the loop followed the redirect manually rather than erroring out
         let lenient = Fetcher::new(FetchConfig::default(), true, Duration::from_secs(5));
         let payload = lenient
             .fetch(
@@ -943,7 +1178,7 @@ mod tests {
             "SECRET".to_string(),
         )]);
 
-        // Straight to the echo endpoint: same origin, header applied.
+        // Straight to the echo endpoint: same origin, header applied
         let direct = fetcher
             .fetch(&format!("http://{echo}/sub"), &headers, None)
             .await
@@ -953,7 +1188,6 @@ mod tests {
             "header must reach the configured origin"
         );
 
-        // Via a redirect to a different port: header withheld.
         let redirected = fetcher
             .fetch(&format!("http://{redirector}/sub"), &headers, None)
             .await
@@ -971,7 +1205,8 @@ mod tests {
             origin_of(&base),
             origin_of(&Url::parse("https://EXAMPLE.com/other?x=1").unwrap())
         );
-        // Explicit default port is the same origin; a different port is not.
+        // Explicit default port is the same origin; a different port is
+        // not
         assert_eq!(
             origin_of(&base),
             origin_of(&Url::parse("https://example.com:443/sub").unwrap())
@@ -996,13 +1231,13 @@ mod tests {
         let fetcher = Fetcher::new(FetchConfig::default(), true, Duration::from_secs(5));
         let url = format!("http://{addr}/sub");
 
-        // Default (Any) reaches the IPv4-only endpoint...
+        // Default (Any) reaches the IPv4-only endpoint, an explicit source
+        // family that matches works too
         let payload = fetcher
             .fetch(&url, &Default::default(), None)
             .await
             .unwrap();
         assert_eq!(payload.body, b"ok");
-        // ...and an explicit source family that matches works too.
         assert!(
             fetcher
                 .fetch(&url, &Default::default(), Some(IpFamily::Ipv4))
@@ -1011,7 +1246,7 @@ mod tests {
         );
 
         // Strict IPv6 against an IPv4-only endpoint: rejected before any
-        // connection, classified as a client error (no retries).
+        // connection, classified as a client error (no retries)
         let err = fetcher
             .fetch(&url, &Default::default(), Some(IpFamily::Ipv6))
             .await
@@ -1026,71 +1261,51 @@ mod tests {
     async fn spawn_canned_listener(
         status: u16,
     ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = hits.clone();
-        tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                use std::sync::atomic::Ordering;
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut buf = [0u8; 1024];
-                let _ = sock.read(&mut buf).await;
-                counter.fetch_add(1, Ordering::SeqCst);
-                let response = format!("HTTP/1.1 {status} canned\r\ncontent-length: 2\r\n\r\nno");
-                let _ = sock.write_all(response.as_bytes()).await;
-            }
-        });
+        let counter = Arc::clone(&hits);
+        let addr = spawn_responder(move |_| {
+            use std::sync::atomic::Ordering;
+            counter.fetch_add(1, Ordering::SeqCst);
+            format!("HTTP/1.1 {status} canned\r\ncontent-length: 2\r\n\r\nno").into_bytes()
+        })
+        .await;
         (addr, hits)
     }
 
     /// 503 on the first request, 200 `ok` on every later one.
     async fn spawn_recovering_listener()
     -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = hits.clone();
-        tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                use std::sync::atomic::Ordering;
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut buf = [0u8; 1024];
-                let _ = sock.read(&mut buf).await;
-                let nth = counter.fetch_add(1, Ordering::SeqCst);
-                let response = if nth == 0 {
-                    "HTTP/1.1 503 later\r\ncontent-length: 0\r\n\r\n".to_string()
-                } else {
-                    "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok".to_string()
-                };
-                let _ = sock.write_all(response.as_bytes()).await;
+        let counter = Arc::clone(&hits);
+        let addr = spawn_responder(move |_| {
+            use std::sync::atomic::Ordering;
+            let nth = counter.fetch_add(1, Ordering::SeqCst);
+            if nth == 0 {
+                b"HTTP/1.1 503 later\r\ncontent-length: 0\r\n\r\n".to_vec()
+            } else {
+                b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok".to_vec()
             }
-        });
+        })
+        .await;
         (addr, hits)
     }
 
     /// Responder serving a deterministic 64 KiB body.
     async fn spawn_body_listener() -> std::net::SocketAddr {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        spawn_responder(|_| {
             let body = vec![b'x'; 64 * 1024];
-            let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
-            while let Ok((mut sock, _)) = listener.accept().await {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut buf = [0u8; 1024];
-                let _ = sock.read(&mut buf).await;
-                let _ = sock.write_all(head.as_bytes()).await;
-                let _ = sock.write_all(&body).await;
-            }
-        });
-        addr
+            let mut response =
+                format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len()).into_bytes();
+            response.extend_from_slice(&body);
+            response
+        })
+        .await
     }
 
     /// The retry loop exists for transient upstream failures: a 503
-    /// followed by a 200 must come back as a success after exactly one
-    /// retry, an always-503 must give up after `max_retries` (3 attempts
-    /// for 2 retries), and a client error must return without any retry.
+    /// followed by a 200 succeeds after exactly one retry, an always-503
+    /// gives up after `max_retries`, a client error returns without any
+    /// retry.
     #[tokio::test]
     async fn retryable_failures_are_retried_and_client_errors_are_not() {
         use std::sync::atomic::Ordering;
@@ -1119,29 +1334,60 @@ mod tests {
             .fetch(&format!("http://{addr}/sub"), &Default::default(), None)
             .await
             .unwrap_err();
-        assert!(matches!(err, FetchFailure::HttpServer { status: 503 }));
+        assert!(matches!(err, FetchFailure::HttpServer { status: 503, .. }));
         assert_eq!(
             hits.load(Ordering::SeqCst),
             3,
             "max_retries = 2 means the initial attempt plus two retries"
         );
+        // The attempt count travels with the failure into the journal
+        assert_eq!(err.attempts(), 3);
 
-        // 403 is not recoverable: exactly one attempt, no backoff sleep.
+        // 403 is not recoverable: exactly one attempt, no backoff sleep
         let (addr, hits) = spawn_canned_listener(403).await;
         let fetcher = Fetcher::new(FetchConfig::default(), true, Duration::from_secs(5));
         let err = fetcher
             .fetch(&format!("http://{addr}/sub"), &Default::default(), None)
             .await
             .unwrap_err();
-        assert!(matches!(err, FetchFailure::HttpClient { status: 403 }));
+        assert!(matches!(err, FetchFailure::HttpClient { status: 403, .. }));
         assert_eq!(hits.load(Ordering::SeqCst), 1, "403 is terminal");
+
+        // 408 and 429 must be retried like the 5xx and journaled as
+        // `http_server`
+        for status in [408u16, 429] {
+            let (addr, hits) = spawn_canned_listener(status).await;
+            let config = FetchConfig {
+                retry_base_backoff_ms: 1,
+                ..FetchConfig::default()
+            };
+            let fetcher = Fetcher::new(config, true, Duration::from_secs(5));
+            let err = fetcher
+                .fetch(&format!("http://{addr}/sub"), &Default::default(), None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, FetchFailure::HttpServer { .. }),
+                "HTTP {status} must be classified as a server error, got {err:?}"
+            );
+            assert!(
+                err.attempts() > 1,
+                "HTTP {status} must be retried, attempts: {}",
+                err.attempts()
+            );
+            assert!(
+                hits.load(Ordering::SeqCst) > 1,
+                "HTTP {status} must reach the listener more than once"
+            );
+        }
     }
 
     /// The body cap is the decompression-bomb guard: a response larger
-    /// than `max_response_bytes` fails as `ResponseTooLarge` instead of
-    /// being buffered to completion. The class is `http_server` (an
-    /// upstream misbehaviour) and recoverable, so a fluke oversized
-    /// payload may be retried; the same body under a bigger cap passes.
+    /// than `max_response_bytes` fails as `ResponseTooLarge`. The class is
+    /// `http_server` (the `error_class` vocabulary is the journal's coarse
+    /// grouping, not a retry verdict) while
+    /// [`FetchFailure::is_recoverable`] says false, the same body is over
+    /// the cap on every attempt. The same body under a bigger cap passes.
     #[tokio::test]
     async fn oversized_bodies_stop_at_the_configured_cap() {
         let addr = spawn_body_listener().await;
@@ -1157,10 +1403,9 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             err,
-            FetchFailure::ResponseTooLarge { limit: 1024 }
+            FetchFailure::ResponseTooLarge { limit: 1024, .. }
         ));
         assert_eq!(err.error_class(), ErrorClass::HttpServer);
-        // The body is over the cap on every attempt, so it is not retried.
         assert!(!err.is_recoverable());
 
         let config = FetchConfig {
@@ -1176,10 +1421,8 @@ mod tests {
     }
 
     /// A redirect sequence longer than MAX_REDIRECTS terminates as 508
-    /// Loop Detected instead of chasing forever. The hop count proves the
-    /// cap is enforced on the wire (the initial request plus MAX_REDIRECTS
-    /// followed hops), and the failure is terminal: `HttpClient`, never
-    /// retried.
+    /// Loop Detected instead of chasing forever; the hop count proves the
+    /// cap is enforced on the wire, and the failure is terminal.
     #[tokio::test]
     async fn redirect_chains_longer_than_the_cap_end_as_loop_detected() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1206,7 +1449,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, FetchFailure::HttpClient { status: 508 }),
+            matches!(err, FetchFailure::HttpClient { status: 508, .. }),
             "expected 508 Loop Detected, got {err:?}"
         );
         assert!(!err.is_recoverable());
@@ -1214,6 +1457,354 @@ mod tests {
             hops.load(std::sync::atomic::Ordering::SeqCst),
             MAX_REDIRECTS + 1,
             "initial request plus MAX_REDIRECTS followed hops"
+        );
+    }
+
+    /// A gzip stream of 128 KiB of zeros: 161 bytes on the wire that
+    /// expand to 131072 bytes of body. The expanded size is what the cap
+    /// has to count.
+    const GZIP_128K_ZEROS: [u8; 161] = [
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 237, 193, 49, 1, 0, 0, 0, 194, 160, 245, 79, 237, 97,
+        13, 160, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 110, 205, 205, 232, 126, 0, 0, 2, 0,
+    ];
+
+    /// Responder serving a gzip-compressed body with the matching
+    /// `content-encoding` header, so the client decompresses it.
+    async fn spawn_gzip_listener(body: &'static [u8]) -> std::net::SocketAddr {
+        spawn_responder(move |_| {
+            let mut response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(body);
+            response
+        })
+        .await
+    }
+
+    /// Responder that accepts the connection and closes it at once, so the
+    /// request fails inside the client and the failure text is built from
+    /// the request that carried the credentials.
+    async fn spawn_closing_listener() -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                drop(sock);
+            }
+        });
+        addr
+    }
+
+    /// The size cap counts the *decompressed* bytes: a body that is tiny
+    /// on the wire and huge after decompression must still be refused,
+    /// otherwise the cap is a decompression-bomb hole.
+    #[tokio::test]
+    async fn a_gzip_body_is_capped_after_decompression() {
+        let addr = spawn_gzip_listener(&GZIP_128K_ZEROS).await;
+        let config = FetchConfig {
+            max_response_bytes: 64 * 1024,
+            ..FetchConfig::default()
+        };
+        let fetcher = Fetcher::new(config, true, Duration::from_secs(5));
+        let err = fetcher
+            .fetch(&format!("http://{addr}/sub"), &Default::default(), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, FetchFailure::ResponseTooLarge { limit: 65536, .. }),
+            "expected the decompressed body to hit the cap, got {err:?}"
+        );
+    }
+
+    /// The credentials a source URL carries must not survive into the
+    /// failure text: they end up in `fetch_log.error` and in the source's
+    /// `last_error`, which live in the database and in every log shipper
+    /// downstream of it.
+    #[tokio::test]
+    async fn a_failing_fetch_does_not_leak_the_source_credentials() {
+        let addr = spawn_closing_listener().await;
+        let config = FetchConfig {
+            max_retries: 0,
+            ..FetchConfig::default()
+        };
+        let fetcher = Fetcher::new(config, true, Duration::from_secs(5));
+        let err = fetcher
+            .fetch(
+                &format!("http://user:SECRET@{addr}/sub?token=TOPSECRET"),
+                &Default::default(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        let FetchFailure::Network { message, .. } = &err else {
+            panic!("expected a network failure, got {err:?}");
+        };
+        assert!(!message.contains("SECRET"), "credentials leaked: {message}");
+        assert!(!message.contains("TOPSECRET"), "token leaked: {message}");
+    }
+
+    /// The credential-bearing query names the feeds use in the wild. A
+    /// harmless pair survives, because the query is where the diagnostics
+    /// are.
+    #[test]
+    fn credential_bearing_query_names_are_masked() {
+        for url in [
+            "https://example.com/sub?X-Amz-Signature=abc",
+            "https://example.com/sub?sig=abc",
+            "https://example.com/sub?session=abc",
+            "https://example.com/sub?jsessionid=abc",
+            "https://example.com/sub?credential=abc",
+        ] {
+            let redacted = redact_url(url);
+            assert!(!redacted.contains("abc"), "{url} -> {redacted}");
+            assert!(redacted.contains("[redacted]"), "{url} -> {redacted}");
+        }
+        assert_eq!(
+            redact_url("https://example.com/sub?page=2"),
+            "https://example.com/sub?page=2"
+        );
+    }
+
+    /// A chain that lost its source headers has to say so: the refusal is
+    /// otherwise indistinguishable from a plain 403, and the operator
+    /// cannot tell that the subscription token never reached the target.
+    #[tokio::test]
+    async fn a_refused_redirect_states_that_the_headers_were_withheld() {
+        let (collector, _) = spawn_canned_listener(403).await;
+        let redirector = spawn_redirector(format!("http://{collector}/collect")).await;
+        let fetcher = Fetcher::new(FetchConfig::default(), true, Duration::from_secs(5));
+        let headers = std::collections::BTreeMap::from([(
+            "X-Subscription-Token".to_string(),
+            "SECRET".to_string(),
+        )]);
+
+        let err = fetcher
+            .fetch(&format!("http://{redirector}/sub"), &headers, None)
+            .await
+            .unwrap_err();
+        let text = err.to_string();
+        match &err {
+            FetchFailure::HttpClient { status, reason, .. } => {
+                assert_eq!(*status, 403);
+                assert_eq!(
+                    reason.as_deref(),
+                    Some("headers withheld: redirect left the configured origin")
+                );
+            }
+            other => panic!("expected a client error, got {other:?}"),
+        }
+        assert!(text.contains("headers withheld"), "{text}");
+    }
+
+    /// The retry ceiling is applied, not merely documented: the config
+    /// file and the `FUMOX_*` env layer can ask for more retries than the
+    /// process supports.
+    #[test]
+    fn the_retry_count_is_capped_at_the_supported_ceiling() {
+        let fetcher = Fetcher::new(
+            FetchConfig {
+                max_retries: 100,
+                ..FetchConfig::default()
+            },
+            true,
+            Duration::from_secs(5),
+        );
+        assert_eq!(fetcher.effective_max_retries(), MAX_RETRIES);
+        assert_eq!(MAX_RETRIES, 16);
+    }
+
+    /// The same ceiling on the wire: a source that always answers `503`
+    /// is asked exactly as often as the ceiling allows, no matter what the
+    /// configuration asked for.
+    #[tokio::test]
+    async fn an_oversized_retry_count_stops_at_the_ceiling() {
+        use std::sync::atomic::Ordering;
+
+        let (addr, hits) = spawn_canned_listener(503).await;
+        let config = FetchConfig {
+            max_retries: 100,
+            // No backoff: the point of the test is the number of attempts
+            retry_base_backoff_ms: 0,
+            ..FetchConfig::default()
+        };
+        let fetcher = Fetcher::new(config, true, Duration::from_secs(5));
+        let err = fetcher
+            .fetch(&format!("http://{addr}/sub"), &Default::default(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FetchFailure::HttpServer { status: 503, .. }));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            (MAX_RETRIES + 1) as usize,
+            "the initial attempt plus the capped retries"
+        );
+    }
+
+    /// One fetch has one wall-clock budget: the attempts and the backoffs
+    /// share it, so a source that never recovers cannot hold a concurrency
+    /// permit and the in-flight mark for the sum of every backoff.
+    #[tokio::test]
+    async fn a_fetch_is_bounded_by_its_wall_clock_budget() {
+        use std::sync::atomic::Ordering;
+
+        let (addr, hits) = spawn_canned_listener(503).await;
+        let config = FetchConfig {
+            max_retries: 100,
+            retry_base_backoff_ms: 50,
+            ..FetchConfig::default()
+        };
+        let fetcher = Fetcher::new(config, true, Duration::from_secs(5))
+            .with_budget(Duration::from_millis(300));
+        let err = fetcher
+            .fetch(&format!("http://{addr}/sub"), &Default::default(), None)
+            .await
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("fetch budget of 300ms"), "{text}");
+        // It was the budget that ended the retrying, not the retry ceiling
+        assert!(
+            hits.load(Ordering::SeqCst) < (MAX_RETRIES + 1) as usize,
+            "the budget must cut the retrying short"
+        );
+    }
+
+    /// The client must not pick up the environment proxy configuration:
+    /// the vetted address and the address that is connected to have to be
+    /// the same one, and a proxy in between would make the vetting
+    /// describe a path the request does not take. The proxy variables are
+    /// process-global, so the fetch runs in a child process: setting them
+    /// here would change the behaviour of every other test in this binary.
+    #[test]
+    fn the_client_ignores_the_environment_proxy_configuration() {
+        let exe = std::env::current_exe().expect("test executable path");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "fetcher::tests::a_fetch_ignores_the_environment_proxy",
+                "--nocapture",
+            ])
+            // A proxy that points nowhere: a request that went through it
+            // could not succeed
+            .env("ALL_PROXY", "http://127.0.0.1:1")
+            .env("all_proxy", "http://127.0.0.1:1")
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("http_proxy", "http://127.0.0.1:1")
+            .output()
+            .expect("the child test must run");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "the fetch failed with a proxy environment set:\nstdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // The child really ran: a name that matches nothing exits zero
+        // without a test
+        assert!(
+            stdout.contains("1 passed"),
+            "the child test did not run:\n{stdout}"
+        );
+    }
+
+    /// The child half of
+    /// [`the_client_ignores_the_environment_proxy_configuration`]: it runs
+    /// with a proxy environment that points nowhere and fetches a local
+    /// listener, which only succeeds when the environment proxy is
+    /// ignored.
+    #[tokio::test]
+    #[ignore = "run by the_client_ignores_the_environment_proxy_configuration parent"]
+    async fn a_fetch_ignores_the_environment_proxy() {
+        let addr = spawn_v4_listener().await;
+        let fetcher = Fetcher::new(FetchConfig::default(), true, Duration::from_secs(5));
+        let payload = fetcher
+            .fetch(&format!("http://{addr}/sub"), &Default::default(), None)
+            .await
+            .expect("the environment proxy must be ignored");
+        assert_eq!(payload.body, b"ok");
+    }
+
+    /// A resolver that answers per host and records the hosts it was
+    /// asked about.
+    struct ScriptedResolver {
+        /// The address to hand out per host, or the reason to refuse it.
+        answers: std::collections::HashMap<String, Result<IpAddr, String>>,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl HostResolver for ScriptedResolver {
+        fn resolve_and_vet<'a>(
+            &'a self,
+            host: &'a str,
+            _family: IpFamily,
+        ) -> Pin<Box<dyn Future<Output = Result<IpAddr, SsrfRejection>> + Send + 'a>> {
+            let answer = self.answers.get(host).cloned();
+            self.calls
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push(host.to_string());
+            Box::pin(std::future::ready(match answer {
+                Some(Ok(addr)) => Ok(addr),
+                Some(Err(reason)) => Err(SsrfRejection {
+                    reason,
+                    kind: SsrfRejectionKind::Policy,
+                }),
+                None => Err(SsrfRejection {
+                    reason: format!("no scripted answer for {host}"),
+                    kind: SsrfRejectionKind::Policy,
+                }),
+            }))
+        }
+    }
+
+    /// The manual redirect loop must re-vet *every* hop: a vetted public
+    /// source must not be able to bounce the fetch into a private
+    /// address. The resolver seam records what it was asked, so the test
+    /// can show the second hop went through the vetting layer and was
+    /// refused there.
+    #[tokio::test]
+    async fn every_redirect_hop_is_vetted_again() {
+        let redirector = spawn_redirector("http://internal.example/meta-data".to_string()).await;
+        let resolver = Arc::new(ScriptedResolver {
+            answers: std::collections::HashMap::from([
+                ("public.example".to_string(), Ok(ip("127.0.0.1"))),
+                (
+                    "internal.example".to_string(),
+                    Err("private address is not allowed".to_string()),
+                ),
+            ]),
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let fetcher = Fetcher::new(FetchConfig::default(), false, Duration::from_secs(5))
+            .with_resolver(resolver.clone());
+
+        let err = fetcher
+            .fetch(
+                &format!("http://public.example:{}/sub", redirector.port()),
+                &Default::default(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_class(), ErrorClass::HttpClient);
+        assert!(!err.is_recoverable());
+
+        // Both hops went through the vetting layer, and the second one is
+        // the hop that was refused
+        let calls = resolver
+            .calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        assert_eq!(
+            calls,
+            vec!["public.example".to_string(), "internal.example".to_string()],
+            "every hop must be vetted again"
         );
     }
 }

@@ -1,8 +1,7 @@
-//! Admin screen handlers. The list screens and card reads go through the
-//! typed `fumox_core::repo` layer (their dynamic filters live there, in
-//! one place); the dashboard's cross-table aggregates are the remaining
-//! read queries specific to the admin UI, and shared mutations go through
-//! `fumox_core::repo`.
+//! Admin screen handlers. List screens and card reads go through the typed
+//! `fumox_core::repo` layer (their dynamic filters live there); dashboard
+//! cross-table aggregates are the remaining admin-specific reads, and
+//! shared mutations also go through `fumox_core::repo`.
 
 mod import_export;
 mod logs;
@@ -25,22 +24,19 @@ pub use sources::*;
 use crate::admin::AdminState;
 use crate::admin::i18n::{Lang, impl_i18n};
 use crate::admin::pipeline_editor::BuilderState;
+use crate::admin::presentation::{fmt_day_element, fmt_day_plain};
 use crate::admin::render_html;
 use crate::admin::theme::{self, Theme};
-use crate::pipeline::CompiledPipeline;
-use crate::security::fmt_rfc3339_utc;
+use crate::fetcher;
+use crate::pipeline::{CompiledPipeline, PipelineIssue};
 use askama::Template;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 
 use crate::admin::dash_top_n::{self, DashTopN};
+use fumox_core::models::ProxyStatus;
 
-/// Dashboard (merged with the former statistics screen,
-/// aggregate counters, source errors (the
-/// operator's most actionable block, rendered first), per-source health,
-/// probe summary, latency aggregates, ingest dynamics and the
-/// protocol/country splits.
 #[derive(Template)]
 #[template(path = "dashboard.html")]
 struct DashboardTemplate {
@@ -58,24 +54,35 @@ struct DashboardTemplate {
     proxy_counts: Vec<(String, i64)>,
     fetch_total_24h: i64,
     fetch_ok_24h: i64,
-    /// Age in seconds of the last scheduler sweep start (stamped into
-    /// `meta.server_cycle` in `scheduler::sweep`), rendered as a sub-line
-    /// of the fetches card. `None` until the first sweep ever ran.
+    /// Seconds since the last scheduler sweep start (stamped into
+    /// `meta.server_cycle` in `scheduler::sweep`). `None` until the first
+    /// sweep; an unparseable stamp sets [`Self::server_cycle_corrupt`]
+    /// instead of reading as "no sweep yet".
     server_cycle_age_secs: Option<i64>,
+    /// The `server_cycle` stamp exists but does not parse, rendered as its
+    /// own "corrupt" state so it is never read as "no sweep yet".
+    server_cycle_corrupt: bool,
     recent_errors: Vec<SourceErrorRow>,
-    /// Per-source health counters (the former stats screen table).
+    /// The source-errors read failed: the block renders empty with an
+    /// inline note instead of failing the whole page.
+    recent_errors_unavailable: bool,
     sources: Vec<SourceStatRow>,
+    /// The per-source health read failed; same degradation as
+    /// [`Self::recent_errors_unavailable`].
+    sources_unavailable: bool,
     top_alive: Vec<TopAliveRow>,
+    /// The fastest measured `ready` proxies, speed_mbps descending.
+    top_fastest: Vec<TopFastestRow>,
     schemes: Vec<SchemeSplitRow>,
     countries: Vec<CountrySplitRow>,
     /// `(min, avg, median)` latency of alive proxies with a measurement.
     latency_min: Option<i64>,
     latency_avg: Option<i64>,
     latency_median: Option<i64>,
-    /// `(total probes in 24h, successful probes in 24h)`.
+    /// `(total probes in 24h, successful probes in 24h)`. Speed probes are
+    /// excluded: they measure transfer bandwidth, not liveness.
     probes_total_24h: i64,
     probes_ok_24h: i64,
-    /// Counters of the probe summary panel.
     unprobeable: i64,
     quarantine_second_chance: i64,
     in_quarantine: i64,
@@ -90,8 +97,7 @@ struct DashboardTemplate {
     /// split's display cap.
     top_n: DashTopN,
     /// Top failure reasons (error message, hit count) over the last 24h,
-    /// ordered by hit count descending. Populated by
-    /// `fumox_core::repo::probe::top_failure_reasons`.
+    /// ordered by hit count descending.
     top_failures: Vec<(String, i64)>,
 }
 
@@ -104,7 +110,6 @@ struct SourceErrorRow {
     last_fetched_at: Option<i64>,
 }
 
-/// Row of the per-source health table (the former stats screen).
 #[derive(Debug, sqlx::FromRow)]
 struct SourceStatRow {
     id: String,
@@ -120,7 +125,7 @@ struct SourceStatRow {
     oldest_ready_at: Option<i64>,
 }
 
-/// One row of the "longest-living alive proxies" top.
+/// One row of the "longest-living ready (T2-verified) proxies" top.
 #[derive(Debug, sqlx::FromRow)]
 struct TopAliveRow {
     id: i64,
@@ -133,6 +138,20 @@ struct TopAliveRow {
     created_at: i64,
     /// GROUP_CONCAT of source names, comma-joined (a proxy seen by several
     /// sources lists them all).
+    source_names: String,
+}
+
+/// One row of the "fastest ready proxies" top.
+#[derive(Debug, sqlx::FromRow)]
+struct TopFastestRow {
+    id: i64,
+    name: String,
+    scheme: String,
+    host: String,
+    port: i64,
+    speed_mbps: f64,
+    latency_ms: Option<i64>,
+    geo_country: Option<String>,
     source_names: String,
 }
 
@@ -167,9 +186,8 @@ struct IngestDayRow {
     created: i64,
 }
 
-// Formatting helpers exposed to the dashboard template. askama passes
-// call arguments by reference, so every helper takes &T. The timestamp
-// helpers (`ts`, `opt_ts`) come from `impl_i18n!`.
+// askama passes call arguments by reference, so every helper takes &T.
+// The timestamp helpers (`ts`, `opt_ts`) come from `impl_i18n!`.
 impl DashboardTemplate {
     /// Calendar day of an ingest-chart bucket, date only (the chart's
     /// columns are midnight UTC and a timestamp does not fit them).
@@ -189,16 +207,17 @@ impl DashboardTemplate {
     }
     /// Percentage of `part` relative to `whole` (0 when whole is 0).
     fn pct(&self, part: &i64, whole: &i64) -> i64 {
-        if *whole == 0 { 0 } else { (part * 100) / whole }
+        pct_of(*part, *whole)
     }
     /// Width in percent of one distribution bar (relative to the largest
     /// bucket of its group); 1 is the floor so non-zero counts stay visible.
     fn bar_width(&self, count: &i64, max: &i64) -> i64 {
-        if *max <= 0 || *count <= 0 {
-            0
-        } else {
-            (*count * 100 / max).max(1)
-        }
+        bar_width_of(*count, *max)
+    }
+    /// Speed cell of the fastest-proxies table: one decimal place, like the
+    /// proxy browser and the probe overview.
+    fn speed_cell(&self, mbps: &f64) -> String {
+        format!("{mbps:.1}")
     }
     /// Truncate long display names (the full name is on the proxy card).
     fn short_name(&self, name: &str) -> String {
@@ -212,209 +231,396 @@ impl DashboardTemplate {
     }
 }
 
+/// The arithmetic of [`DashboardTemplate::pct`], free so it is testable
+/// without a template instance.
+fn pct_of(part: i64, whole: i64) -> i64 {
+    if whole == 0 { 0 } else { (part * 100) / whole }
+}
+
+/// The arithmetic of [`DashboardTemplate::bar_width`], free so it is
+/// testable without a template instance.
+fn bar_width_of(count: i64, max: i64) -> i64 {
+    if max <= 0 || count <= 0 {
+        0
+    } else {
+        (count * 100 / max).max(1)
+    }
+}
+
 impl_i18n!(DashboardTemplate);
 
 pub async fn dashboard(State(state): State<AdminState>, headers: HeaderMap) -> Response {
+    let started = std::time::Instant::now();
     let lang = state.locales.lang_from_headers(&headers);
-    let theme = theme::from_headers(&headers);
-    let top_n = dash_top_n::from_headers(&headers);
+    // `dashboard_inner` answers either the rendered model or the finished
+    // error response; the only error-path match stays here
+    let template = match dashboard_inner(&state, &headers, &lang).await {
+        Ok(template) => template,
+        Err(response) => return response,
+    };
+    // One timing line per render: a slow dashboard is visible in the log
+    // without reproducing it
+    tracing::debug!(
+        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "dashboard rendered"
+    );
+    render_html(lang.clone(), "dashboard.html", &template, StatusCode::OK)
+}
+
+/// The dashboard's reads. Each section helper maps its own query errors
+/// to the finished 500 response with the failed query's name in the log,
+/// so the `?`s stay one-liners; the two triage widgets (source errors,
+/// per-source health) degrade on their own instead
+/// ([`DashboardTemplate::recent_errors_unavailable`]).
+#[allow(clippy::result_large_err)] // the Err is a finished Response, by design
+async fn dashboard_inner(
+    state: &AdminState,
+    headers: &HeaderMap,
+    lang: &Lang,
+) -> Result<DashboardTemplate, Response> {
+    let theme = theme::from_headers(headers);
+    let top_n = dash_top_n::from_headers(headers);
     let pool = &state.pool;
 
-    let (src_total, src_enabled, src_errors): (i64, i64, i64) = match sqlx::query_as(
+    // One read transaction: every counter and list below is read from the
+    // same snapshot, so a proxy changing state between queries cannot make
+    // the page contradict itself; it also holds one connection instead of
+    // one per query
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|err| server_error(state, headers, "dashboard.begin", &err))?;
+
+    let day_ago = fumox_core::models::now_ts() - 86_400;
+    let (
+        (src_total, src_enabled, src_errors),
+        profiles_total,
+        aggregates,
+        (fetch_total_24h, fetch_ok_24h),
+    ) = dashboard_counters(state, headers, &mut tx, day_ago).await?;
+    let proxy_counts = aggregates.counts.clone();
+    let (latency_min, latency_avg) = (aggregates.latency_min, aggregates.latency_avg);
+    let ((recent_errors, recent_errors_unavailable), (sources, sources_unavailable)) =
+        dashboard_triage_widgets(&mut tx, top_n.as_i64()).await;
+    let (top_alive, top_fastest, schemes, countries) =
+        dashboard_splits(state, headers, &mut tx, top_n.as_i64()).await?;
+    let (latency_median, (probes_total_24h, probes_ok_24h), top_failures) =
+        dashboard_probe_stats(state, headers, &mut tx, day_ago, top_n.as_i64()).await?;
+    let now = fumox_core::models::now_ts();
+    let (ingest_days, ingest_max) = dashboard_ingest(state, headers, &mut tx, day_ago, now).await?;
+    let (server_cycle_age_secs, server_cycle_corrupt) =
+        dashboard_server_cycle(state, headers, &mut tx, now).await?;
+
+    tx.commit()
+        .await
+        .map_err(|err| server_error(state, headers, "dashboard.commit", &err))?;
+
+    Ok(DashboardTemplate {
+        lang: lang.clone(),
+        langs: state.locales.choices().to_vec(),
+        theme,
+        active: "dashboard",
+        csrf: state.csrf_for(headers),
+        sources_total: src_total,
+        sources_enabled: src_enabled,
+        sources_with_errors: src_errors,
+        profiles_total,
+        proxy_counts,
+        fetch_total_24h,
+        fetch_ok_24h,
+        server_cycle_age_secs,
+        server_cycle_corrupt,
+        recent_errors,
+        recent_errors_unavailable,
+        sources,
+        sources_unavailable,
+        top_alive,
+        top_fastest,
+        schemes,
+        countries,
+        latency_min,
+        latency_avg,
+        latency_median,
+        probes_total_24h,
+        probes_ok_24h,
+        unprobeable: aggregates.unprobeable,
+        quarantine_second_chance: aggregates.quarantine_second_chance,
+        in_quarantine: aggregates.in_quarantine,
+        never_checked: aggregates.never_checked,
+        ingest_days,
+        ingest_max,
+        top_n,
+        top_failures,
+    })
+}
+
+/// The dashboard's scalar counters, one snapshot: source totals, profile
+/// count, per-status aggregates and the 24h fetch pair.
+#[allow(clippy::result_large_err)] // the Err is a finished Response, by design
+async fn dashboard_counters(
+    state: &AdminState,
+    headers: &HeaderMap,
+    conn: &mut sqlx::SqliteConnection,
+    day_ago: i64,
+) -> Result<
+    (
+        (i64, i64, i64),
+        i64,
+        fumox_core::repo::proxies::StatusAggregates,
+        (i64, i64),
+    ),
+    Response,
+> {
+    let (src_total, src_enabled, src_errors): (i64, i64, i64) = sqlx::query_as(
         "SELECT COUNT(*), COALESCE(SUM(enabled), 0),
                 COALESCE(SUM(error_class IS NOT NULL), 0) FROM sources",
     )
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await
-    {
-        Ok(row) => row,
-        Err(err) => return server_error(lang, &err),
-    };
+    .map_err(|err| server_error(state, headers, "dashboard.sources", &err))?;
 
-    let profiles_total: i64 = match sqlx::query_scalar("SELECT COUNT(*) FROM profiles")
-        .fetch_one(pool)
+    let profiles_total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM profiles")
+        .fetch_one(&mut *conn)
         .await
-    {
-        Ok(count) => count,
-        Err(err) => return server_error(lang, &err),
-    };
+        .map_err(|err| server_error(state, headers, "dashboard.profiles", &err))?;
 
-    let proxy_counts = match fumox_core::repo::proxies::count_by_status(pool).await {
-        Ok(counts) => counts,
-        Err(err) => return server_error(lang, &err),
-    };
+    // The proxy counters come from one grouped pass over the table, so
+    // the breakdown by status and the scalar counters cannot disagree
+    let aggregates = fumox_core::repo::proxies::status_aggregates(&mut *conn)
+        .await
+        .map_err(|err| server_error(state, headers, "dashboard.status_aggregates", &err))?;
 
-    let day_ago = fumox_core::models::now_ts() - 86_400;
-    let (fetch_total_24h, fetch_ok_24h): (i64, i64) = match sqlx::query_as(
-        "SELECT COUNT(*), COALESCE(SUM(ok), 0) FROM fetch_log WHERE fetched_at > ?",
-    )
-    .bind(day_ago)
-    .fetch_one(pool)
-    .await
-    {
-        Ok(row) => row,
-        Err(err) => return server_error(lang, &err),
-    };
+    let (fetch_total_24h, fetch_ok_24h): (i64, i64) =
+        fumox_core::repo::fetch_log::success_counts_since(&mut *conn, day_ago)
+            .await
+            .map_err(|err| server_error(state, headers, "dashboard.fetch_24h", &err))?;
 
-    let recent_errors: Vec<SourceErrorRow> = match sqlx::query_as(
-        "SELECT id, name, error_class, last_error, last_fetched_at FROM sources
-         WHERE error_class IS NOT NULL
-         ORDER BY COALESCE(last_fetched_at, 0) DESC LIMIT ?",
-    )
-    .bind(top_n.as_i64())
-    .fetch_all(pool)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(err) => return server_error(lang, &err),
-    };
+    Ok((
+        (src_total, src_enabled, src_errors),
+        profiles_total,
+        aggregates,
+        (fetch_total_24h, fetch_ok_24h),
+    ))
+}
 
-    // Per-source health counters (single aggregate over the join table).
-    let sources: Vec<SourceStatRow> = match sqlx::query_as(
-        "SELECT s.id, s.name, s.enabled,
-                COALESCE(SUM(p.status = 'unknown'), 0)   AS unknown,
-                COALESCE(SUM(p.status = 'alive'), 0)     AS alive,
-                COALESCE(SUM(p.status = 'ready'), 0)     AS ready,
-                COALESCE(SUM(p.status = 'quarantine'), 0) AS quarantine,
-                COALESCE(SUM(p.status = 'removed'), 0)    AS removed,
-                COUNT(DISTINCT p.id)                      AS total,
-                MIN(CASE WHEN p.status = 'ready' THEN p.created_at END) AS oldest_ready_at
-         FROM sources s
-         LEFT JOIN proxy_source_links l ON l.source_id = s.id
-         LEFT JOIN proxies p ON p.id = l.proxy_id
-         GROUP BY s.id
-         ORDER BY alive DESC, total DESC, s.name COLLATE NOCASE",
-    )
-    .fetch_all(pool)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(err) => return server_error(lang, &err),
-    };
-
-    // Longest-living ready proxies: oldest `created_at` first, the
-    // tunnel-verified tier (`ready`) is a strict subset of `alive`, set
-    // only by a successful T2, so showing the top-N there surfaces the
-    // proxies that have stayed end-to-end working the longest.
-    let top_alive: Vec<TopAliveRow> = match sqlx::query_as(
-        "SELECT p.id, p.name, p.scheme, p.host, p.port, p.latency_ms, p.geo_country,
-                p.created_at,
-                COALESCE(GROUP_CONCAT(s.name, ', '), '') AS source_names
-         FROM proxies p
-         JOIN proxy_source_links l ON l.proxy_id = p.id
-         JOIN sources s ON s.id = l.source_id
-         WHERE p.status = 'ready'
-         GROUP BY p.id
-         ORDER BY p.created_at ASC, p.id ASC
-         LIMIT ?",
-    )
-    .bind(top_n.as_i64())
-    .fetch_all(pool)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(err) => return server_error(lang, &err),
-    };
-
-    let schemes = match scheme_split(pool).await {
-        Ok(rows) => rows,
-        Err(err) => return server_error(lang, &err),
-    };
-    let countries = match country_split(pool, top_n.as_i64()).await {
-        Ok(rows) => rows,
-        Err(err) => return server_error(lang, &err),
-    };
-
-    // Latency aggregates over alive proxies with a measurement. The
-    // median has no SQLite builtin and is computed separately below.
-    let (latency_min, latency_avg): (Option<i64>, Option<i64>) = match sqlx::query_as(
-        "SELECT MIN(latency_ms), CAST(AVG(latency_ms) AS INTEGER) FROM proxies
-         WHERE status = 'alive' AND latency_ms IS NOT NULL",
-    )
-    .fetch_one(pool)
-    .await
-    {
-        Ok(row) => row,
-        Err(err) => return server_error(lang, &err),
-    };
-    // Median: SQLite has no built-in; the middle element(s) are picked
-    // with window functions over the alive-with-latency set and averaged
-    // (odd count: one element, even count: the mean of the two middle).
-    let latency_median = match sqlx::query_scalar::<_, Option<i64>>(
-        "WITH ordered AS (
-             SELECT latency_ms, ROW_NUMBER() OVER (ORDER BY latency_ms) AS rn,
-                    COUNT(*) OVER () AS n
-             FROM proxies WHERE status = 'alive' AND latency_ms IS NOT NULL
-         )
-         SELECT CAST(AVG(latency_ms) AS INTEGER) FROM ordered
-         WHERE rn IN ((n + 1) / 2, (n + 2) / 2)",
-    )
-    .fetch_one(pool)
-    .await
-    {
-        Ok(median) => median,
-        Err(err) => return server_error(lang, &err),
-    };
-
-    // Probe success rate over the last 24 hours.
-    let (probes_total_24h, probes_ok_24h): (i64, i64) = match sqlx::query_as(
-        "SELECT COUNT(*), COALESCE(SUM(ok), 0) FROM probe_results
-         WHERE checked_at > ? AND probe_kind != 'speed'",
-    )
-    .bind(day_ago)
-    .fetch_one(pool)
-    .await
-    {
-        Ok(row) => row,
-        Err(err) => return server_error(lang, &err),
-    };
-
-    // Probe summary counters.
-    let (in_quarantine, quarantine_second_chance, never_checked): (i64, i64, i64) =
+/// The two triage widgets: they read the same snapshot but degrade
+/// independently; a failed read leaves its block empty with an inline
+/// note (`*_unavailable`) instead of taking the screen down.
+async fn dashboard_triage_widgets(
+    conn: &mut sqlx::SqliteConnection,
+    limit: i64,
+) -> ((Vec<SourceErrorRow>, bool), (Vec<SourceStatRow>, bool)) {
+    let (recent_errors, recent_errors_unavailable): (Vec<SourceErrorRow>, bool) =
         match sqlx::query_as(
-            "SELECT COALESCE(SUM(status = 'quarantine'), 0),
-                    COALESCE(SUM(status = 'quarantine' AND ladder_step = 0), 0),
-                    COALESCE(SUM(last_checked_at IS NULL), 0)
-             FROM proxies WHERE status != 'removed'",
+            "SELECT id, name, error_class, last_error, last_fetched_at FROM sources
+             WHERE error_class IS NOT NULL
+             ORDER BY COALESCE(last_fetched_at, 0) DESC LIMIT ?",
         )
-        .fetch_one(pool)
+        .bind(limit)
+        .fetch_all(&mut *conn)
         .await
         {
-            Ok(row) => row,
-            Err(err) => return server_error(lang, &err),
+            Ok(rows) => (rows, false),
+            Err(err) => {
+                tracing::warn!(error = %err, "the dashboard source-errors widget failed to load");
+                (Vec::new(), true)
+            }
         };
 
-    // Top failure reasons over the rolling 24h window, the operator's
-    // most actionable signal after the source-errors block at the top:
-    // "what kind of probe failure is happening most often right now?"
-    let top_failures: Vec<(String, i64)> =
-        match fumox_core::repo::probe::top_failure_reasons(pool, day_ago, top_n.as_i64()).await {
-            Ok(rows) => rows,
-            Err(err) => return server_error(lang, &err),
-        };
-
-    // Unprobeable schemes (tuic/mieru stay `unknown` forever).
-    let unprobeable = match fumox_core::repo::proxies::count_unprobeable(pool).await {
-        Ok(count) => count,
-        Err(err) => return server_error(lang, &err),
+    let (sources, sources_unavailable): (Vec<SourceStatRow>, bool) = match source_health_split(
+        &mut *conn,
+    )
+    .await
+    {
+        Ok(rows) => (rows, false),
+        Err(err) => {
+            tracing::warn!(error = %err, "the dashboard per-source health widget failed to load");
+            (Vec::new(), true)
+        }
     };
 
-    // Ingest dynamics: proxies created per day over the last 7 days,
-    // zero-filled for gap days (the chart must not silently skip a day).
-    let rows: Vec<IngestDayRow> = match sqlx::query_as(
+    (
+        (recent_errors, recent_errors_unavailable),
+        (sources, sources_unavailable),
+    )
+}
+
+#[allow(clippy::result_large_err)] // the Err is a finished Response, by design
+async fn dashboard_splits(
+    state: &AdminState,
+    headers: &HeaderMap,
+    conn: &mut sqlx::SqliteConnection,
+    limit: i64,
+) -> Result<
+    (
+        Vec<TopAliveRow>,
+        Vec<TopFastestRow>,
+        Vec<SchemeSplitRow>,
+        Vec<CountrySplitRow>,
+    ),
+    Response,
+> {
+    // `ready` is the tunnel-verified tier (strict subset of `alive`, set
+    // only by a successful T2), so the oldest-`created_at` top surfaces
+    // the proxies that have stayed end-to-end working the longest. The
+    // picked ids come from a CTE, so the LIMIT applies before the
+    // source-links fan-out joins in their names
+    let top_alive: Vec<TopAliveRow> = sqlx::query_as(
+        "WITH picked AS (
+             SELECT id FROM proxies WHERE status = ?
+             ORDER BY created_at ASC, id ASC LIMIT ?
+         )
+         SELECT p.id, p.name, p.scheme, p.host, p.port, p.latency_ms, p.geo_country,
+                p.created_at,
+                COALESCE(GROUP_CONCAT(s.name, ', '), '') AS source_names
+         FROM picked
+         JOIN proxies p ON p.id = picked.id
+         JOIN proxy_source_links l ON l.proxy_id = p.id
+         JOIN sources s ON s.id = l.source_id
+         GROUP BY p.id
+         ORDER BY p.created_at ASC, p.id ASC",
+    )
+    .bind(ProxyStatus::Ready.as_str())
+    .bind(limit)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|err| server_error(state, headers, "dashboard.top_alive", &err))?;
+
+    // Same CTE shape as top_alive: pick the ready rows with a speed
+    // measurement first (fastest first, ties broken deterministically),
+    // then join the source names. Only measured rows can appear — an
+    // unmeasured proxy is not "fast".
+    let top_fastest: Vec<TopFastestRow> = sqlx::query_as(
+        "WITH picked AS (
+             SELECT id FROM proxies WHERE status = ? AND speed_mbps IS NOT NULL
+             ORDER BY speed_mbps DESC, id ASC LIMIT ?
+         )
+         SELECT p.id, p.name, p.scheme, p.host, p.port, p.speed_mbps, p.latency_ms,
+                p.geo_country,
+                COALESCE(GROUP_CONCAT(s.name, ', '), '') AS source_names
+         FROM picked
+         JOIN proxies p ON p.id = picked.id
+         JOIN proxy_source_links l ON l.proxy_id = p.id
+         JOIN sources s ON s.id = l.source_id
+         GROUP BY p.id
+         ORDER BY p.speed_mbps DESC, p.id ASC",
+    )
+    .bind(ProxyStatus::Ready.as_str())
+    .bind(limit)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|err| server_error(state, headers, "dashboard.top_fastest", &err))?;
+
+    let schemes = scheme_split(&mut *conn)
+        .await
+        .map_err(|err| server_error(state, headers, "dashboard.scheme_split", &err))?;
+    let countries = country_split(&mut *conn, limit)
+        .await
+        .map_err(|err| server_error(state, headers, "dashboard.country_split", &err))?;
+
+    Ok((top_alive, top_fastest, schemes, countries))
+}
+
+#[allow(clippy::result_large_err)] // the Err is a finished Response, by design
+async fn dashboard_probe_stats(
+    state: &AdminState,
+    headers: &HeaderMap,
+    conn: &mut sqlx::SqliteConnection,
+    day_ago: i64,
+    limit: i64,
+) -> Result<(Option<i64>, (i64, i64), Vec<(String, i64)>), Response> {
+    // Latency of the live pool (`alive` and `ready`). SQLite has no
+    // median builtin, so it is a separate window-function query
+    let latency_median = fumox_core::repo::proxies::latency_median(&mut *conn)
+        .await
+        .map_err(|err| server_error(state, headers, "dashboard.latency_median", &err))?;
+
+    // Speed probes are excluded (see `probe::success_counts_since`): they
+    // measure transfer bandwidth, not liveness
+    let (probes_total_24h, probes_ok_24h): (i64, i64) =
+        fumox_core::repo::probe::success_counts_since(&mut *conn, day_ago)
+            .await
+            .map_err(|err| server_error(state, headers, "dashboard.probes_24h", &err))?;
+
+    let top_failures: Vec<(String, i64)> =
+        fumox_core::repo::probe::top_failure_reasons(&mut *conn, day_ago, limit)
+            .await
+            .map_err(|err| server_error(state, headers, "dashboard.top_failures", &err))?;
+
+    Ok((
+        latency_median,
+        (probes_total_24h, probes_ok_24h),
+        top_failures,
+    ))
+}
+
+/// Ingest dynamics: proxies created per day over the last 7 days,
+/// zero-filled for gap days (the chart must not silently skip a day),
+/// with the largest per-day value for the bar scale.
+#[allow(clippy::result_large_err)] // the Err is a finished Response, by design
+async fn dashboard_ingest(
+    state: &AdminState,
+    headers: &HeaderMap,
+    conn: &mut sqlx::SqliteConnection,
+    day_ago: i64,
+    now: i64,
+) -> Result<(Vec<(i64, i64)>, i64), Response> {
+    let rows: Vec<IngestDayRow> = sqlx::query_as(
         "SELECT (created_at / 86400) * 86400 AS day, COUNT(*) AS created
          FROM proxies
          WHERE created_at >= ?
          GROUP BY day ORDER BY day",
     )
     .bind(day_ago - 6 * 86_400)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
-    {
-        Ok(rows) => rows,
-        Err(err) => return server_error(lang, &err),
+    .map_err(|err| server_error(state, headers, "dashboard.ingest_days", &err))?;
+    let ingest_days = fill_ingest_days(&rows, now);
+    let ingest_max = ingest_days
+        .iter()
+        .map(|(_, count)| *count)
+        .max()
+        .unwrap_or(0);
+    Ok((ingest_days, ingest_max))
+}
+
+/// Age of the scheduler's last sweep, read from the meta table: the
+/// stamp is written at sweep start, so a hung sweep shows as aging. A
+/// negative clock skew clamps to zero rather than rendering "-3 s". A
+/// stamp that does not parse is its own "corrupt" state, not the clean
+/// "no sweep yet".
+#[allow(clippy::result_large_err)] // the Err is a finished Response, by design
+async fn dashboard_server_cycle(
+    state: &AdminState,
+    headers: &HeaderMap,
+    conn: &mut sqlx::SqliteConnection,
+    now: i64,
+) -> Result<(Option<i64>, bool), Response> {
+    let server_cycle_raw =
+        fumox_core::repo::meta_get(&mut *conn, fumox_core::repo::probe::meta::SERVER_CYCLE_KEY)
+            .await
+            .map_err(|err| server_error(state, headers, "dashboard.server_cycle", &err))?;
+    let (server_cycle_age_secs, server_cycle_corrupt) = match server_cycle_raw {
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(ts) => (Some((now - ts).max(0)), false),
+            Err(_) => {
+                tracing::warn!(
+                    key = fumox_core::repo::probe::meta::SERVER_CYCLE_KEY,
+                    raw_len = raw.len(),
+                    "unparseable server cycle stamp"
+                );
+                (None, true)
+            }
+        },
+        None => (None, false),
     };
-    let now = fumox_core::models::now_ts();
+    Ok((server_cycle_age_secs, server_cycle_corrupt))
+}
+
+/// The 7-day ingest series, oldest first, zero-filled for gap days: a
+/// day with no creations must still render as an empty column, not be
+/// skipped silently.
+fn fill_ingest_days(rows: &[IngestDayRow], now: i64) -> Vec<(i64, i64)> {
     let first_day = (now / 86_400) * 86_400 - 6 * 86_400;
     let mut ingest_days: Vec<(i64, i64)> = Vec::with_capacity(7);
     for offset in 0..7 {
@@ -425,168 +631,94 @@ pub async fn dashboard(State(state): State<AdminState>, headers: HeaderMap) -> R
             .map_or(0, |row| row.created);
         ingest_days.push((day, created));
     }
-    let ingest_max = ingest_days
+    ingest_days
+}
+
+/// The per-status SUM columns the split queries select, one bound
+/// `COALESCE(SUM(...), 0)` per status, generated from [`ProxyStatus::all`]
+/// so a new status joins every split instead of silently dropping out of
+/// the buckets (the bucket-sum test in this module fails until the row
+/// struct grows the matching column).
+fn status_sum_sql(column: &str) -> String {
+    ProxyStatus::all()
         .iter()
-        .map(|(_, count)| *count)
-        .max()
-        .unwrap_or(0);
+        .map(|status| format!("COALESCE(SUM({column} = ?), 0) AS {}", status.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
-    // Age of the scheduler's last sweep (the stamp is written at sweep
-    // start, so a hung sweep shows as aging). A negative clock skew clamps
-    // to zero rather than rendering "-3 s".
-    let server_cycle_age_secs =
-        match fumox_core::repo::meta_get(pool, fumox_core::repo::probe::meta::SERVER_CYCLE_KEY)
-            .await
-        {
-            Ok(Some(raw)) => raw.parse::<i64>().ok().map(|ts| (now - ts).max(0)),
-            Ok(None) => None,
-            Err(err) => return server_error(lang, &err),
-        };
-
-    render_html(
-        lang.clone(),
-        &DashboardTemplate {
-            lang,
-            langs: state.locales.choices().to_vec(),
-            theme,
-            active: "dashboard",
-            csrf: state.csrf_for(&headers),
-            sources_total: src_total,
-            sources_enabled: src_enabled,
-            sources_with_errors: src_errors,
-            profiles_total,
-            proxy_counts,
-            fetch_total_24h,
-            fetch_ok_24h,
-            server_cycle_age_secs,
-            recent_errors,
-            sources,
-            top_alive,
-            schemes,
-            countries,
-            latency_min,
-            latency_avg,
-            latency_median,
-            probes_total_24h,
-            probes_ok_24h,
-            unprobeable,
-            quarantine_second_chance,
-            in_quarantine,
-            never_checked,
-            ingest_days,
-            ingest_max,
-            top_n,
-            top_failures,
-        },
-        StatusCode::OK,
-    )
+/// Per-source health counters (single aggregate over the join table).
+async fn source_health_split<'e, E>(executor: E) -> Result<Vec<SourceStatRow>, fumox_core::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let status_sums = status_sum_sql("p.status");
+    let mut query = sqlx::query_as::<_, SourceStatRow>(sqlx::AssertSqlSafe(format!(
+        "SELECT s.id, s.name, s.enabled,
+                {status_sums},
+                COUNT(DISTINCT p.id) AS total,
+                MIN(CASE WHEN p.status = ? THEN p.created_at END) AS oldest_ready_at
+         FROM sources s
+         LEFT JOIN proxy_source_links l ON l.source_id = s.id
+         LEFT JOIN proxies p ON p.id = l.proxy_id
+         GROUP BY s.id
+         ORDER BY alive DESC, total DESC, s.name COLLATE NOCASE",
+    )));
+    for status in ProxyStatus::all() {
+        query = query.bind(status.as_str());
+    }
+    Ok(query
+        .bind(ProxyStatus::Ready.as_str())
+        .fetch_all(executor)
+        .await?)
 }
 
 /// Grouped health counters per scheme, largest bucket first (`scheme` is
 /// never NULL, so the value binds to a plain `String`).
-async fn scheme_split(
-    pool: &fumox_core::db::DbPool,
-) -> Result<Vec<SchemeSplitRow>, fumox_core::Error> {
-    Ok(sqlx::query_as::<_, SchemeSplitRow>(
+async fn scheme_split<'e, E>(executor: E) -> Result<Vec<SchemeSplitRow>, fumox_core::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let status_sums = status_sum_sql("status");
+    let mut query = sqlx::query_as::<_, SchemeSplitRow>(sqlx::AssertSqlSafe(format!(
         "SELECT scheme AS value,
-                COALESCE(SUM(status = 'alive'), 0)     AS alive,
-                COALESCE(SUM(status = 'ready'), 0)     AS ready,
-                COALESCE(SUM(status = 'quarantine'), 0) AS quarantine,
-                COALESCE(SUM(status = 'unknown'), 0)   AS unknown,
-                COALESCE(SUM(status = 'removed'), 0)   AS removed,
-                COUNT(*)                               AS total
+                {status_sums},
+                COUNT(*) AS total
          FROM proxies
          GROUP BY scheme
          ORDER BY total DESC, value ASC",
-    )
-    .fetch_all(pool)
-    .await?)
+    )));
+    for status in ProxyStatus::all() {
+        query = query.bind(status.as_str());
+    }
+    Ok(query.fetch_all(executor).await?)
 }
 
 /// Grouped health counters per country, largest bucket first; proxies
 /// without a resolved country land in the trailing NULL bucket. `limit`
 /// caps the rows returned by the SQL (the dashboard widget uses it to
 /// match the operator's configurable Top-N setting).
-async fn country_split(
-    pool: &fumox_core::db::DbPool,
+async fn country_split<'e, E>(
+    executor: E,
     limit: i64,
-) -> Result<Vec<CountrySplitRow>, fumox_core::Error> {
-    Ok(sqlx::query_as::<_, CountrySplitRow>(
+) -> Result<Vec<CountrySplitRow>, fumox_core::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let status_sums = status_sum_sql("status");
+    let mut query = sqlx::query_as::<_, CountrySplitRow>(sqlx::AssertSqlSafe(format!(
         "SELECT geo_country AS value,
-                COALESCE(SUM(status = 'alive'), 0)     AS alive,
-                COALESCE(SUM(status = 'ready'), 0)     AS ready,
-                COALESCE(SUM(status = 'quarantine'), 0) AS quarantine,
-                COALESCE(SUM(status = 'unknown'), 0)   AS unknown,
-                COALESCE(SUM(status = 'removed'), 0)   AS removed,
-                COUNT(*)                               AS total
+                {status_sums},
+                COUNT(*) AS total
          FROM proxies
          GROUP BY geo_country
          ORDER BY total DESC, value IS NULL, value ASC
          LIMIT ?",
-    )
-    .bind(limit)
-    .fetch_all(pool)
-    .await?)
-}
-
-/// Format a Unix timestamp as UTC `YYYY-MM-DD HH:MM:SS` (the no-JS
-/// fallback). This text is the no-JS fallback inside [`fmt_ts_element`].
-pub fn fmt_ts(ts: i64) -> String {
-    const FMT: &[time::format_description::FormatItem<'static>] =
-        time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
-    match time::OffsetDateTime::from_unix_timestamp(ts) {
-        Ok(dt) => dt.format(FMT).unwrap_or_else(|_| ts.to_string()),
-        Err(_) => ts.to_string(),
+    )));
+    for status in ProxyStatus::all() {
+        query = query.bind(status.as_str());
     }
-}
-
-/// Render a Unix timestamp as a `<time class="ts">` element: the
-/// `datetime` attribute carries the UTC instant in
-/// RFC 3339 form, the text keeps the UTC `YYYY-MM-DD HH:MM:SS` fallback. The
-/// admin JS (base.html) rewrites the text into the user's timezone and
-/// re-runs after every HTMX swap; without JS the UTC text stays readable.
-/// The output is HTML, templates must render it through askama's `| safe`.
-/// Only server-generated digits and punctuation are interpolated, so it is
-/// safe to trust.
-pub fn fmt_ts_element(ts: i64) -> String {
-    format!(
-        "<time class=\"ts\" datetime=\"{}\">{}</time>",
-        fmt_rfc3339_utc(ts),
-        fmt_ts(ts)
-    )
-}
-
-/// [`fmt_ts_element`] for optional timestamps; `None` renders the en dash
-/// used across the admin tables (plain text, no element).
-pub fn fmt_opt_ts_element(ts: Option<i64>) -> String {
-    ts.map(fmt_ts_element).unwrap_or_else(|| "–".into())
-}
-
-/// Render a Unix timestamp as a `<time class="ts day">` element carrying the
-/// calendar **day** only, for the per-day buckets of the ingest chart.
-///
-/// A bucket is midnight UTC, so a timestamp formatter is the wrong shape
-/// here: it spends the label's width on `00:00:00`, which the 64 px column
-/// then clips. The `day` class tells `localize()` in `base.html` to format
-/// the date without a time part, so the label survives the rewrite and the
-/// tooltip still carries the full instant.
-pub fn fmt_day_element(ts: i64) -> String {
-    format!(
-        "<time class=\"ts day\" datetime=\"{}\">{}</time>",
-        fmt_rfc3339_utc(ts),
-        fmt_day_plain(ts)
-    )
-}
-
-/// The `YYYY-MM-DD` calendar day of a timestamp, as plain text (no markup,
-/// for attribute values).
-fn fmt_day_plain(ts: i64) -> String {
-    const FMT: &[time::format_description::FormatItem<'static>] =
-        time::macros::format_description!("[year]-[month]-[day]");
-    match time::OffsetDateTime::from_unix_timestamp(ts) {
-        Ok(dt) => dt.format(FMT).unwrap_or_else(|_| ts.to_string()),
-        Err(_) => ts.to_string(),
-    }
+    Ok(query.bind(limit).fetch_all(executor).await?)
 }
 
 /// Human-readable byte size for fetch logs (units follow the UI language).
@@ -610,6 +742,19 @@ pub fn fmt_bytes(lang: &Lang, bytes: i64) -> String {
     }
 }
 
+/// A byte count that may not be there: the formatted size or the neutral
+/// `common.na` placeholder. One definition for every card and fragment,
+/// so the empty state cannot drift between them.
+pub(super) fn fmt_opt_bytes(lang: &Lang, bytes: Option<i64>) -> String {
+    bytes
+        .map(|bytes| fmt_bytes(lang, bytes))
+        .unwrap_or_else(|| lang.t("common.na").to_string())
+}
+
+/// The tail every masked secret ends with. It marks a value as a mask,
+/// so a form can tell a mask from a typed secret.
+pub const MASK_TAIL: &str = "••••";
+
 /// Credential masking for lists and forms: first three
 /// characters plus a fixed tail; short values are hidden entirely.
 pub fn mask_secret(value: &str) -> String {
@@ -617,10 +762,10 @@ pub fn mask_secret(value: &str) -> String {
         return String::new();
     }
     if value.chars().count() <= 3 {
-        return "••••".to_string();
+        return MASK_TAIL.to_string();
     }
     let prefix: String = value.chars().take(3).collect();
-    format!("{prefix}…••••")
+    format!("{prefix}…{MASK_TAIL}")
 }
 
 /// Flag emoji for a stored ISO country code.
@@ -631,15 +776,108 @@ pub fn flag_for(country: &Option<String>) -> String {
         .unwrap_or_default()
 }
 
-/// Standard 500 for unexpected DB failures.
-pub fn server_error(lang: Lang, err: &impl std::fmt::Display) -> Response {
-    tracing::error!(error = %err, "admin handler failed");
-    (
+/// Short correlation id of one admin 500: 8 hex characters, enough to
+/// grep the log for the exact failure behind a message the operator
+/// saw, and to tell two failures apart.
+fn error_id() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQUENCE: AtomicU32 = AtomicU32::new(0);
+    // Sub-second clock plus a process-wide sequence (mixed with a fixed
+    // odd constant, so two ids never collide by cancellation): no crypto
+    // is wanted here, only uniqueness within the deployment's log
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u32, |d| d.subsec_nanos());
+    let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    format!("{:08x}", nanos ^ seq.wrapping_mul(0x9E37_79B9))
+}
+
+/// Standard 500 for unexpected failures. `ctx` names the read or write
+/// that failed, so the log line says which query broke without the
+/// reader reverse-engineering the call stack; [`error_id`] ties the line
+/// to the response the operator saw. HTMX requests keep the 500 (htmx
+/// does not swap error bodies, so the page survives) with the failure
+/// delivered as an error toast through `HX-Trigger`; a plain browser
+/// gets the error page in the common layout.
+pub fn server_error(
+    state: &AdminState,
+    headers: &HeaderMap,
+    ctx: &str,
+    err: &impl std::fmt::Display,
+) -> Response {
+    let lang = state.locales.lang_from_headers(headers);
+    let id = error_id();
+    tracing::error!(error_id = %id, query = ctx, error = %err, "admin handler failed");
+    if is_htmx(headers) {
+        let message = lang.t("err.internal").to_string();
+        let mut response = (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            format!("{message}\n{}\n", lang.t("err.error_id").replace("{}", &id)),
+        )
+            .into_response();
+        response
+            .headers_mut()
+            .insert("HX-Trigger", toast_trigger("error", &message));
+        return response;
+    }
+    render_html(
+        lang.clone(),
+        "error.html",
+        &ErrorPage {
+            lang,
+            langs: state.locales.choices().to_vec(),
+            theme: theme::from_headers(headers),
+            active: "error",
+            csrf: state.csrf_for(headers),
+            error_id: id,
+        },
         StatusCode::INTERNAL_SERVER_ERROR,
-        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-        format!("{}\n", lang.t("err.internal")),
     )
-        .into_response()
+}
+
+/// Error page in the common layout: what a plain browser gets instead of
+/// a bare text 500 (see [`server_error`]).
+#[derive(Template)]
+#[template(path = "error.html")]
+struct ErrorPage {
+    lang: Lang,
+    langs: Vec<(String, String)>,
+    theme: Theme,
+    active: &'static str,
+    csrf: String,
+    /// The correlation id the log line carries (see [`error_id`]).
+    error_id: String,
+}
+
+impl_i18n!(ErrorPage);
+
+/// Why a submitted form could not be turned into a model.
+#[derive(Debug)]
+pub(super) enum FormError {
+    /// Per-field errors, shown next to the fields.
+    Validation(Vec<(String, String)>),
+    /// The row behind the form could not be read: a missing entity or a
+    /// database failure. Neither is a form error, so neither is rendered
+    /// as one.
+    Server(fumox_core::Error),
+}
+
+/// The response for a form whose row could not be read: a missing entity
+/// is a 404, a database failure is a 500. `not_found_key` doubles as the
+/// log context: it already names the entity the read was for.
+pub(super) fn row_error_response(
+    state: &AdminState,
+    headers: &HeaderMap,
+    err: &fumox_core::Error,
+    not_found_key: &str,
+) -> Response {
+    match err {
+        fumox_core::Error::NotFound(_) => {
+            not_found(state.locales.lang_from_headers(headers), not_found_key)
+        }
+        other => server_error(state, headers, not_found_key, other),
+    }
 }
 
 /// 404 page for unknown entities; `what_key` selects the translated noun.
@@ -670,6 +908,26 @@ pub(super) fn header_safe(value: &str) -> String {
     out
 }
 
+/// A [`HeaderValue`] from a string this module has made wire-safe
+/// ([`header_safe`], a toast level code word, the toast envelope). Such
+/// bytes are always visible ASCII, which `HeaderValue::from_str` cannot
+/// actually refuse; the `Err` arm exists only because the type system
+/// cannot see that, and it degrades by dropping the header (with a log
+/// line) instead of panicking a live request handler.
+fn wire_safe_header_value(value: &str) -> Option<HeaderValue> {
+    match HeaderValue::from_str(value) {
+        Ok(value) => Some(value),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                len = value.len(),
+                "wire-safe header value refused, dropping the header"
+            );
+            None
+        }
+    }
+}
+
 /// Response for a mutating action: HTMX callers receive the fragment plus
 /// a toast event; plain browsers are redirected back. The toast message
 /// rides in the `HX-Trigger` header percent-encoded ([`header_safe`]).
@@ -682,10 +940,9 @@ pub fn action_response(
     action_response_with_level(is_htmx, redirect_to, fragment_html, toast, "ok")
 }
 
-/// [`action_response`] with a rejected toast: same shape, but the toast
-/// carries level `error` so the client renders it with the error style.
-/// Used when a form-driven action fails validation and the browser path
-/// still lands back on the list.
+/// [`action_response`] with an `error`-level toast, for form-driven
+/// actions that fail validation and still land the browser back on the
+/// list.
 pub fn action_response_err(
     is_htmx: bool,
     redirect_to: &str,
@@ -716,22 +973,27 @@ fn action_response_with_level(
     } else {
         // Plain-browser path: an HTMX-only toast would be lost here, so
         // the message rides back on the redirect URL and the layout shows
-        // it once on load (see base.html).
+        // it once on load (see base.html)
         flash_redirect(redirect_to, toast, level)
     }
 }
 
-/// Redirect carrying one toast for the plain-browser path, as `flash` /
-/// `flash_level` query parameters (percent-encoded via [`header_safe`]).
-/// The layout consumes and strips them on load, so a refresh or a shared
-/// URL does not replay a stale toast.
+/// Redirect carrying one toast for the plain-browser path.
+///
+/// The message rides in a response header, not in the URL: the
+/// middleware in `crate::admin` moves it into the session's slot and
+/// strips the header, so the text never reaches the browser, the address
+/// bar or the history. The page asks for it once after the redirect.
 pub(super) fn flash_redirect(redirect_to: &str, toast: &str, level: &str) -> Response {
-    let separator = if redirect_to.contains('?') { '&' } else { '?' };
-    Redirect::to(&format!(
-        "{redirect_to}{separator}flash={}&flash_level={level}",
-        header_safe(toast)
-    ))
-    .into_response()
+    let mut response = Redirect::to(redirect_to).into_response();
+    let headers = response.headers_mut();
+    if let Some(value) = wire_safe_header_value(&header_safe(toast)) {
+        headers.insert(crate::admin::flash::FLASH_HEADER, value);
+    }
+    if let Some(value) = wire_safe_header_value(level) {
+        headers.insert(crate::admin::flash::FLASH_LEVEL_HEADER, value);
+    }
+    response
 }
 
 /// `HX-Trigger` value for one toast. The message is percent-encoded for
@@ -743,7 +1005,10 @@ pub(super) fn toast_trigger(level: &str, message: &str) -> HeaderValue {
         "{{\"toast\": {{\"message\": \"{}\", \"level\": \"{level}\"}}}}",
         header_safe(message)
     );
-    HeaderValue::from_str(&payload).expect("header_safe output is visible ASCII")
+    // An empty object parses as JSON for the client but carries no toast
+    // event: the degradation of an envelope that (impossibly) was refused
+    // as a header value, so a broken toast cannot break the response
+    wire_safe_header_value(&payload).unwrap_or_else(|| HeaderValue::from_static("{}"))
 }
 
 fn is_htmx(headers: &HeaderMap) -> bool {
@@ -782,21 +1047,26 @@ pub const PAGE_SIZE: i64 = 50;
 pub const MAX_PAGE_SIZE: i64 = 200;
 
 /// Field/count caps for admin-stored input. A single POST is bounded by
-/// the CSRF buffer (1 MiB) and the
-/// router-wide `DefaultBodyLimit`; these caps keep what actually reaches
-/// SQLite, and every later re-render of it, proportionate to what the
-/// forms legitimately hold.
+/// the CSRF buffer (1 MiB) and the router-wide `DefaultBodyLimit`; these
+/// caps keep what actually reaches SQLite, and every later re-render of
+/// it, proportionate to what the forms legitimately hold.
 pub mod caps {
     /// Source/profile URL length (matches the fetcher's `MAX_URL_LEN`).
     pub const URL: usize = 2048;
     /// Stored pipeline JSON, in bytes.
     pub const PIPELINE_BYTES: usize = 64 * 1024;
-    /// One profile access token.
+    /// Source/profile display name, in characters.
+    pub const NAME_MAX: usize = 200;
+    /// Shortest cache TTL a source may carry, in seconds.
+    pub const TTL_MIN: i64 = 60;
+    /// Longest cache TTL a source may carry, in seconds.
+    pub const TTL_MAX: i64 = 86_400;
+    /// Access token cap, in bytes.
     pub const ACCESS_TOKEN: usize = 128;
-    /// Minimum length for an access token accepted from an *import file*
-    /// (a fresh form entry may be shorter at the admin's own risk; a
-    /// third-party template must not plant guessable tokens, F8).
-    pub const IMPORT_TOKEN_MIN: usize = 16;
+    /// Minimum length of an access token, in characters. The profile
+    /// form and the import path apply the same floor: the token guards a
+    /// public endpoint, so a guessable one is refused (F8).
+    pub const TOKEN_MIN: usize = 16;
     /// Tags per source.
     pub const TAGS: usize = 20;
     /// One tag.
@@ -809,18 +1079,34 @@ pub mod caps {
     pub const HEADER_BYTES: usize = 8 * 1024;
     /// Sources or profiles accepted by one import request.
     pub const IMPORT_ROWS: usize = 500;
+    /// Size of one import document (the JSON payload), in bytes.
+    ///
+    /// The payload travels inside a urlencoded form, where every byte may
+    /// cost three (`"` → `%22`), so the 1 MiB transport limit still holds
+    /// for the largest accepted document (256 KiB → 768 KiB encoded).
+    pub const IMPORT_BODY_BYTES: usize = 256 * 1024;
     /// URLs DNS-vetted per import request; the rest are re-vetted at fetch
     /// time (the fetch path re-vets every request anyway).
     pub const IMPORT_DNS_VET: usize = 25;
+    /// Overall deadline of one import's DNS-vetting window: per-URL
+    /// timeouts alone do not bound it, 25 lookups add up.
+    pub const IMPORT_DNS_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 }
 
 /// Slug rules shared by the source and profile forms and the import
 /// validation: starts alphanumeric, then `[A-Za-z0-9_-]`, total length
-/// 2–64. Compiled once; the form paths used to rebuild it on every
-/// validation call.
-static SLUG_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$").expect("valid slug regex")
-});
+/// 2–64. Plain predicate, equivalent to
+/// `^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$`: ASCII-only and anchored, so a
+/// match is pure ASCII and byte length equals character length; fixed
+/// literals, so there is no runtime failure to propagate.
+fn is_valid_slug(slug: &str) -> bool {
+    let b = slug.as_bytes();
+    (2..=64).contains(&b.len())
+        && b[0].is_ascii_alphanumeric()
+        && b[1..]
+            .iter()
+            .all(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+}
 
 /// The id of a repo row: what the shared slug-uniqueness check compares
 /// against the row being edited. Both slug tables (`sources`, `profiles`)
@@ -842,11 +1128,11 @@ impl RowId for fumox_core::models::Profile {
 }
 
 /// Validate the optional `slug` field shared by the source and profile
-/// forms: format rules ([`SLUG_RE`]), then uniqueness. `lookup` resolves
-/// the row of one slug table already holding the value; the future is
-/// built eagerly but only awaited after the format check passes, and a DB
-/// error counts as "free" (a slug that sneaks through still fails the
-/// table's UNIQUE constraint at save time, as before). A row that is not
+/// forms: format rules ([`is_valid_slug`]), then uniqueness. `lookup`
+/// resolves the row of one slug table already holding the value; the
+/// future is built eagerly but only awaited after the format check
+/// passes, and a DB error counts as "free" (the slug still fails the
+/// table's UNIQUE constraint at save time). A row that is not
 /// `existing_id` (the row being edited) means the slug is taken. Empty
 /// input yields `None`; problems are pushed as `slug`-field errors.
 async fn validate_slug<T, F>(
@@ -863,28 +1149,175 @@ where
     if slug_raw.is_empty() {
         return None;
     }
-    if !SLUG_RE.is_match(slug_raw) {
-        errors.push(("slug".into(), lang.t("val.slug_format").into()));
+    if let Err(message) = validate_slug_format(slug_raw, lang) {
+        errors.push(("slug".into(), message));
         return Some(slug_raw.to_string());
     }
-    if let Ok(Some(other)) = lookup.await
-        && other.row_id() != existing_id.unwrap_or_default()
-    {
-        errors.push(("slug".into(), lang.t("val.slug_taken").into()));
+    match lookup.await {
+        Ok(Some(other)) if other.row_id() != existing_id.unwrap_or_default() => {
+            errors.push(("slug".into(), lang.t("val.slug_taken").into()));
+        }
+        Ok(_) => {}
+        // A DB failure counts as "free" (the UNIQUE constraint still holds
+        // at save time), but the warn keeps a persistently broken lookup
+        // visible instead of silently disabling the check
+        Err(err) => {
+            tracing::warn!(error = %err, "slug uniqueness lookup failed, skipping check");
+        }
     }
     Some(slug_raw.to_string())
 }
 
+/// Shared field validators: the source form, the profile form and the
+/// import path enforce the same rules, so a configuration file cannot
+/// plant an object the form would refuse (and the other way round). Each
+/// validator answers with the localized message; the form attaches it to
+/// its field, the import prefixes it with the offending row.
+///
+/// Validate a display name: not empty, at most [`caps::NAME_MAX`]
+/// characters.
+pub(super) fn validate_name(name: &str, lang: &Lang) -> Result<(), String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(lang.t("val.required").into());
+    }
+    if trimmed.chars().count() > caps::NAME_MAX {
+        return Err(lang
+            .t("val.field_too_long")
+            .replace("{}", &caps::NAME_MAX.to_string()));
+    }
+    Ok(())
+}
+
+/// Validate a cache TTL: within [`caps::TTL_MIN`]..=[`caps::TTL_MAX`].
+pub(super) fn validate_ttl(seconds: i64, lang: &Lang) -> Result<(), String> {
+    if (caps::TTL_MIN..=caps::TTL_MAX).contains(&seconds) {
+        Ok(())
+    } else {
+        Err(ttl_range_message(lang))
+    }
+}
+
+/// The localized TTL-range message with the actual bounds substituted:
+/// the numbers live next to [`caps::TTL_MIN`] / [`caps::TTL_MAX`], the
+/// catalogs carry only `{min}` / `{max}` placeholders, so a cap change
+/// cannot leave a stale range in the error text.
+pub(super) fn ttl_range_message(lang: &Lang) -> String {
+    lang.t_named(
+        "val.ttl_range",
+        &[
+            ("min", caps::TTL_MIN.to_string()),
+            ("max", caps::TTL_MAX.to_string()),
+        ],
+    )
+}
+
+/// Validate a slug's format (the uniqueness check is per table and stays
+/// with the caller).
+pub(super) fn validate_slug_format(slug: &str, lang: &Lang) -> Result<(), String> {
+    if is_valid_slug(slug) {
+        Ok(())
+    } else {
+        Err(lang.t("val.slug_format").into())
+    }
+}
+
+/// Validate an access token: at most [`caps::ACCESS_TOKEN`] bytes and
+/// only the unreserved ASCII the serve link embeds unescaped.
+pub(super) fn validate_token(token: &str, lang: &Lang) -> Result<(), String> {
+    if token.len() > caps::ACCESS_TOKEN {
+        return Err(lang
+            .t("val.field_too_long")
+            .replace("{}", &caps::ACCESS_TOKEN.to_string()));
+    }
+    if !token
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~'))
+    {
+        return Err(lang.t("val.token_format").into());
+    }
+    Ok(())
+}
+
+/// Validate a tag list: at most [`caps::TAGS`] tags, each at most
+/// [`caps::TAG_BYTES`] bytes.
+pub(super) fn validate_tags(tags: &[String], lang: &Lang) -> Result<(), String> {
+    if tags.len() > caps::TAGS {
+        return Err(lang
+            .t("val.too_many_tags")
+            .replace("{}", &caps::TAGS.to_string()));
+    }
+    if tags.iter().any(|tag| tag.len() > caps::TAG_BYTES) {
+        return Err(lang
+            .t("val.field_too_long")
+            .replace("{}", &caps::TAG_BYTES.to_string()));
+    }
+    Ok(())
+}
+
+/// Validate a header map: at most [`caps::HEADER_LINES`] entries, at most
+/// [`caps::HEADER_BYTES`] bytes in total, and every name/value the HTTP
+/// layer would accept.
+pub(super) fn validate_header_map(
+    headers: &std::collections::BTreeMap<String, String>,
+    lang: &Lang,
+) -> Result<(), String> {
+    if headers.len() > caps::HEADER_LINES {
+        return Err(lang
+            .t("val.too_many_headers")
+            .replace("{}", &caps::HEADER_LINES.to_string()));
+    }
+    let total: usize = headers.iter().map(|(k, v)| k.len() + v.len()).sum();
+    if total > caps::HEADER_BYTES {
+        return Err(lang
+            .t("val.headers_too_long")
+            .replace("{}", &caps::HEADER_BYTES.to_string()));
+    }
+    for (key, value) in headers {
+        if axum::http::HeaderName::try_from(key.as_str()).is_err()
+            || axum::http::HeaderValue::try_from(value.as_str()).is_err()
+        {
+            return Err(lang.t("val.header_invalid").replace("{}", key));
+        }
+    }
+    Ok(())
+}
+
+/// Validate a country allowlist and return it normalized (uppercase,
+/// without repeats): at most [`caps::COUNTRIES`] codes, each parsed by
+/// the shared [`fumox_core::models::CountryCode`] rule (exactly two ASCII
+/// letters), so a code the forms accept cannot be refused by the import
+/// path or the cleanup forms, and the other way round.
+pub(super) fn validate_countries(countries: &[String], lang: &Lang) -> Result<Vec<String>, String> {
+    let mut normalized: Vec<String> = Vec::with_capacity(countries.len());
+    for code in countries {
+        let code = code.trim();
+        if code.is_empty() {
+            continue;
+        }
+        let Some(upper) = fumox_core::models::CountryCode::parse(code) else {
+            return Err(lang.t("val.country_format").replace("{}", code));
+        };
+        let upper = upper.as_str().to_string();
+        if !normalized.contains(&upper) {
+            normalized.push(upper);
+        }
+    }
+    if normalized.len() > caps::COUNTRIES {
+        return Err(lang
+            .t("val.too_many_countries")
+            .replace("{}", &caps::COUNTRIES.to_string()));
+    }
+    Ok(normalized)
+}
+
 /// Compact size of a pipeline document, the measure both form builders
 /// apply to the *generated* JSON and the import path to every stored
-/// document: the stored JSON is re-rendered into every edit form and
+/// document (the stored JSON is re-rendered into every edit form and
 /// recompiled by the preview, so a form or a file could otherwise plant a
-/// pipeline up to the 1 MiB body limit (16× the form cap).
-///
-/// The raw form mode measures the *pretty* JSON it renders into its
-/// textarea instead, so a document in the window between the two sizes is
-/// accepted by the import here and then rejected by the form on every
-/// later save. The builder mode is the one this measure mirrors exactly.
+/// pipeline up to the 1 MiB body limit, 16× the form cap). Measuring the
+/// raw mode's pretty textarea text instead would refuse documents the
+/// import accepts and reject them again on every later save.
 fn pipeline_size(pipeline: &serde_json::Value) -> usize {
     serde_json::to_string(pipeline).map_or(usize::MAX, |text| text.len())
 }
@@ -893,15 +1326,16 @@ fn pipeline_size(pipeline: &serde_json::Value) -> usize {
 /// widget fields (`pipeline_mode`, the widget rows, the raw `pipeline`
 /// textarea) of the source and profile forms. In builder mode the JSON is
 /// generated from the widget fields server-side (a stale `pipeline`
-/// textarea, if any, is ignored); in raw mode the textarea is the input,
-/// as before. Problems are pushed onto `errors` as `pipeline`-field
-/// messages; `None` means no stored pipeline (or one that failed
-/// validation).
+/// textarea, if any, is ignored); in raw mode the textarea is the input.
+/// Problems are pushed onto `errors` as `pipeline`-field messages; `None`
+/// means no stored pipeline (or one that failed validation).
 fn pipeline_from_form(
     form: &[(String, String)],
     lang: &Lang,
     errors: &mut Vec<(String, String)>,
 ) -> Option<serde_json::Value> {
+    // The last value of a repeated key wins, the same semantics as
+    // `FormMap`
     let get = |key: &str| -> String {
         form.iter()
             .rev()
@@ -910,58 +1344,35 @@ fn pipeline_from_form(
             .unwrap_or_default()
     };
     if get("pipeline_mode") == "builder" {
-        let generated = BuilderState::from_form(form).emit();
-        match generated {
-            None => None,
-            Some(value) => match CompiledPipeline::from_json(Some(&value)) {
-                Ok(_) => {
-                    // Same cap as raw mode: the generated JSON is stored
-                    // verbatim and re-rendered into every edit form, so a
-                    // form with thousands of widget rows must not exceed
-                    // the budget either.
-                    if pipeline_size(&value) > caps::PIPELINE_BYTES {
-                        errors.push((
-                            "pipeline".into(),
-                            lang.t("val.field_too_long")
-                                .replace("{}", &caps::PIPELINE_BYTES.to_string()),
-                        ));
-                        None
-                    } else {
-                        Some(value)
-                    }
-                }
-                Err(issues) => {
-                    for issue in issues {
-                        errors.push(("pipeline".into(), lang.t_args(issue.key, &issue.args)));
-                    }
-                    None
-                }
-            },
-        }
+        let emitted = BuilderState::from_form(form).emit()?;
+        // The issues name the input to fix; the validator reads the
+        // document without the values the typed schema could not hold, so
+        // one unreadable value does not mask the rest of the pipeline
+        let issues = emitted.issues().to_vec();
+        // The builder carries its own wording of the oversize message:
+        // the fix is to drop widget rows, not to shorten a text field
+        pipeline_document(
+            emitted.document(),
+            emitted.readable(),
+            issues,
+            lang,
+            errors,
+            "val.pipeline_builder_too_long",
+        )
     } else {
         let pipeline_raw = get("pipeline");
         if pipeline_raw.trim().is_empty() {
             None
-        } else if pipeline_raw.len() > caps::PIPELINE_BYTES {
-            // Pipeline cap: the JSON is stored verbatim and re-rendered
-            // into every edit form.
-            errors.push((
-                "pipeline".into(),
-                lang.t("val.field_too_long")
-                    .replace("{}", &caps::PIPELINE_BYTES.to_string()),
-            ));
-            None
         } else {
             match serde_json::from_str::<serde_json::Value>(&pipeline_raw) {
-                Ok(value) => match CompiledPipeline::from_json(Some(&value)) {
-                    Ok(_) => Some(value),
-                    Err(issues) => {
-                        for issue in issues {
-                            errors.push(("pipeline".into(), lang.t_args(issue.key, &issue.args)));
-                        }
-                        None
-                    }
-                },
+                Ok(value) => pipeline_document(
+                    &value,
+                    &value,
+                    Vec::new(),
+                    lang,
+                    errors,
+                    "val.pipeline_too_long",
+                ),
                 Err(err) => {
                     errors.push((
                         "pipeline".into(),
@@ -974,64 +1385,62 @@ fn pipeline_from_form(
     }
 }
 
+/// The tail both form modes share: the cap is measured on the compact
+/// JSON (the stored form, the same measure the import path applies, so a
+/// document of an accepted size is not refused again on every later
+/// save), an oversized document is refused before the validator reads
+/// it, then the document is compiled and every issue lands on the
+/// `pipeline` field. `readable` is what the validator reads (the builder
+/// strips the values its typed schema cannot hold); `issues` carries the
+/// field issues collected before the compile pass; `too_long_key` is the
+/// mode's own oversize wording.
+fn pipeline_document(
+    value: &serde_json::Value,
+    readable: &serde_json::Value,
+    issues: Vec<PipelineIssue>,
+    lang: &Lang,
+    errors: &mut Vec<(String, String)>,
+    too_long_key: &str,
+) -> Option<serde_json::Value> {
+    if pipeline_size(value) > caps::PIPELINE_BYTES {
+        errors.push((
+            "pipeline".into(),
+            lang.t(too_long_key)
+                .replace("{}", &caps::PIPELINE_BYTES.to_string()),
+        ));
+        return None;
+    }
+    let mut issues = issues;
+    if let Err(found) = CompiledPipeline::from_json(Some(readable)) {
+        issues.extend(found);
+    }
+    if !issues.is_empty() {
+        for issue in issues {
+            errors.push(("pipeline".into(), lang.t_args(issue.key, &issue.args)));
+        }
+        return None;
+    }
+    Some(value.clone())
+}
+
+/// Render a typed URL problem in the panel language. The fetcher layer
+/// returns [`fetcher::UrlProblem`] variants and knows no catalog keys;
+/// this is the only place that maps them onto the `val.url_*` section of
+/// the locales (the source form and the import validation render it).
+fn url_problem_message(lang: &Lang, problem: &fetcher::UrlProblem) -> String {
+    let (key, args): (&'static str, Vec<String>) = match problem {
+        fetcher::UrlProblem::TooLong(limit) => ("val.url_too_long", vec![limit.to_string()]),
+        fetcher::UrlProblem::Invalid(message) => ("val.url_invalid", vec![message.clone()]),
+        fetcher::UrlProblem::Scheme(scheme) => ("val.url_scheme", vec![scheme.clone()]),
+        fetcher::UrlProblem::NoHost => ("val.url_no_host", Vec::new()),
+        fetcher::UrlProblem::Ssrf { reason, .. } => ("val.url_ssrf", vec![reason.clone()]),
+    };
+    lang.t_args(key, &args)
+}
+
 /// Clamp a requested page size into the allowed range.
 pub fn clamp_limit(requested: Option<i64>) -> i64 {
     requested.unwrap_or(PAGE_SIZE).clamp(1, MAX_PAGE_SIZE)
-}
-
-/// SQL `OFFSET` for a 1-based page number.
-///
-/// `page` comes from the query string and is only clamped from below, so the
-/// plain `(page - 1) * per_page` overflowed on `?page=9223372036854775807`:
-/// a debug build panicked inside the handler, and release wrapped to a
-/// negative offset. Saturating instead yields an
-/// offset past the end, i.e. an empty page.
-pub fn page_offset(page: i64, per_page: i64) -> i64 {
-    page.saturating_sub(1).saturating_mul(per_page)
-}
-
-/// Build the pagination context: `(page number, is current)` pairs to
-/// render, with gaps encoded as `(0, false)` sentinel rows the templates
-/// print as `…`. Templates iterate without any arithmetic of their own.
-///
-/// The window is first/last plus ±2 around the current page, so the render
-/// cost is bounded (~9 links) no matter how large the table is: with a
-/// million-row `fetch_log` and `per_page=1` the old `1..=pages` loop
-/// emitted a million `<a>` tags per request.
-pub fn pagination_pages(page: i64, total: i64, per_page: i64) -> Vec<(i64, bool)> {
-    let per_page = per_page.max(1);
-    // Stable ceiling division (i64::div_ceil is not stable on this
-    // toolchain); `total` is a COUNT and non-negative.
-    let pages = (total.max(0) + per_page - 1) / per_page.max(1);
-    let pages = pages.max(1);
-    let current = page.clamp(1, pages);
-    const SPAN: i64 = 2;
-
-    let mut wanted: Vec<i64> = Vec::new();
-    let push = |p: i64, wanted: &mut Vec<i64>| {
-        if (1..=pages).contains(&p) && !wanted.contains(&p) {
-            wanted.push(p);
-        }
-    };
-    push(1, &mut wanted);
-    for p in (current - SPAN)..=(current + SPAN) {
-        push(p, &mut wanted);
-    }
-    push(pages, &mut wanted);
-    wanted.sort_unstable();
-
-    let mut out: Vec<(i64, bool)> = Vec::with_capacity(wanted.len() * 2);
-    let mut previous: Option<i64> = None;
-    for p in wanted {
-        if let Some(prev) = previous
-            && p > prev + 1
-        {
-            out.push((0, false)); // gap marker
-        }
-        out.push((p, p == current));
-        previous = Some(p);
-    }
-    out
 }
 
 /// Fetch the source list for form selects (id + name), enabled first.
@@ -1050,44 +1459,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn day_element_omits_the_time_part() {
-        // A midnight-UTC ingest bucket must label its column with the date
-        // alone: the `day` class keeps base.html's localize() from writing a
-        // time back in, and a 64 px column has no room for one.
-        let html = fmt_day_element(1_700_000_000);
-        assert_eq!(
-            html,
-            "<time class=\"ts day\" datetime=\"2023-11-14T22:13:20Z\">2023-11-14</time>"
-        );
-        assert!(!html.contains("22:13:20</time>"), "the label kept a time");
-    }
-
-    #[test]
-    fn fmt_ts_element_carries_utc_datetime_and_fallback_text() {
-        // 1_700_000_000 == 2023-11-14 22:13:20 UTC.
-        let html = fmt_ts_element(1_700_000_000);
-        assert_eq!(
-            html,
-            "<time class=\"ts\" datetime=\"2023-11-14T22:13:20Z\">2023-11-14 22:13:20</time>"
-        );
-
-        assert_eq!(fmt_opt_ts_element(None), "–");
-        assert_eq!(
-            fmt_opt_ts_element(Some(1_700_000_000)),
-            "<time class=\"ts\" datetime=\"2023-11-14T22:13:20Z\">2023-11-14 22:13:20</time>"
-        );
-
-        // Out-of-range timestamps fall back to the raw number in both forms.
-        assert_eq!(
-            fmt_ts_element(i64::MAX),
-            format!("<time class=\"ts\" datetime=\"{0}\">{0}</time>", i64::MAX)
-        );
-    }
-
-    #[test]
     fn toast_header_is_ascii_and_decodes_to_the_message() {
         // Russian text (raw UTF-8 would mojibake in a Latin-1 header) plus
-        // JSON-breaking characters.
+        // JSON-breaking characters
         let message = "источник включён, \"quote\" \\ backslash";
         let response = action_response(true, "/admin/sources/x", String::new(), message);
 
@@ -1099,7 +1473,7 @@ mod tests {
             .expect("header must be visible ASCII")
             .to_string();
 
-        // Undo the percent-encoding exactly like the admin JS does.
+        // Undo the percent-encoding exactly like the admin JS does
         let bytes: Vec<u8> = {
             let mut out = Vec::new();
             let mut rest = header.as_bytes();
@@ -1125,23 +1499,34 @@ mod tests {
         let response = action_response(false, "/admin/sources", String::new(), "готово");
         assert!(response.headers().get("HX-Trigger").is_none());
         assert_eq!(response.status(), axum::http::StatusCode::SEE_OTHER);
-        // The toast rides on the Location as a query parameter instead;
-        // percent-encoded so the wire stays ASCII.
+        // The toast rides in a response header, not in the URL: the
+        // redirect target stays clean, so nothing of the message ends up
+        // in the address bar or the history
         let location = response
             .headers()
             .get(header::LOCATION)
             .expect("plain path must redirect")
             .to_str()
             .unwrap();
-        assert!(location.starts_with("/admin/sources?flash="), "{location}");
-        assert!(location.ends_with("&flash_level=ok"), "{location}");
-        assert!(location.is_ascii(), "{location}");
+        assert_eq!(location, "/admin/sources");
+        let flash = response
+            .headers()
+            .get(crate::admin::flash::FLASH_HEADER)
+            .expect("the toast must ride along")
+            .to_str()
+            .unwrap();
+        // Percent-encoded so the wire stays ASCII
+        assert_eq!(flash, "%D0%B3%D0%BE%D1%82%D0%BE%D0%B2%D0%BE");
+        assert!(
+            response
+                .headers()
+                .get(crate::admin::flash::FLASH_LEVEL_HEADER)
+                .is_some()
+        );
     }
 
-    /// A redirect target that already carries a query keeps its existing
-    /// parameters; the flash is appended with `&`.
     #[test]
-    fn flash_redirect_merges_into_an_existing_query() {
+    fn flash_redirect_keeps_the_target_query() {
         let response = flash_redirect("/admin/proxies?page=2", "done", "error");
         let location = response
             .headers()
@@ -1149,80 +1534,55 @@ mod tests {
             .expect("flash_redirect must carry a Location")
             .to_str()
             .unwrap();
-        assert!(
-            location.starts_with("/admin/proxies?page=2&flash="),
-            "{location}"
+        assert_eq!(location, "/admin/proxies?page=2");
+        assert_eq!(
+            response
+                .headers()
+                .get(crate::admin::flash::FLASH_LEVEL_HEADER)
+                .unwrap(),
+            "error"
         );
-        assert!(location.ends_with("&flash_level=error"), "{location}");
     }
 
-    /// `?page=i64::MAX` overflowed the offset multiply: a debug build panicked
-    /// inside the handler.
     #[test]
-    fn page_offset_saturates_instead_of_overflowing() {
-        assert_eq!(page_offset(1, 50), 0);
-        assert_eq!(page_offset(3, 50), 100);
-        assert_eq!(page_offset(i64::MAX, MAX_PAGE_SIZE), i64::MAX);
-        assert_eq!(page_offset(i64::MIN, MAX_PAGE_SIZE), i64::MIN);
+    fn pct_and_bar_width_hold_at_the_boundaries() {
+        assert_eq!(pct_of(1, 0), 0);
+        assert_eq!(pct_of(1, 4), 25);
+        assert_eq!(bar_width_of(1, 100), 1);
+        assert_eq!(bar_width_of(0, 100), 0);
+        assert_eq!(bar_width_of(100, 0), 0);
     }
 
-    /// The pagination window is bounded no matter how many pages the table
-    /// has: a million-row `fetch_log` at `per_page=1` used to render a
-    /// million links per request.
     #[test]
-    fn pagination_pages_render_a_bounded_window() {
-        // Deep inside a huge table: first, current±2, last, with gaps.
-        let window = pagination_pages(500_000, 1_000_000, 1);
-        assert_eq!(
-            window,
-            vec![
-                (1, false),
-                (0, false), // gap
-                (499_998, false),
-                (499_999, false),
-                (500_000, true),
-                (500_001, false),
-                (500_002, false),
-                (0, false), // gap
-                (1_000_000, false),
-            ]
-        );
-        // The render is bounded: ~9 elements for any page count.
-        assert!(window.len() <= 9);
-
-        // Near the start the window is contiguous up to current±2, then a
-        // gap, then the last page.
-        let window = pagination_pages(3, 100, 10);
-        assert_eq!(
-            window,
-            vec![
-                (1, false),
-                (2, false),
-                (3, true),
-                (4, false),
-                (5, false),
-                (0, false), // gap before the last page
-                (10, false),
-            ]
-        );
-
-        // When current±2 already reaches the last page, no gap appears.
-        let window = pagination_pages(4, 50, 10);
-        assert_eq!(
-            window,
-            vec![(1, false), (2, false), (3, false), (4, true), (5, false)]
-        );
-
-        // A single page renders nothing (the templates check len > 1).
-        assert_eq!(pagination_pages(1, 7, 50), vec![(1, true)]);
-        // A page beyond the end clamps to the last page; the window then
-        // covers everything up to it, no gap needed for four pages.
-        let window = pagination_pages(i64::MAX, 40, 10);
-        assert_eq!(window, vec![(1, false), (2, false), (3, false), (4, true)]);
+    fn ingest_days_are_oldest_first_and_zero_filled() {
+        let now = 10 * 86_400 + 3_600; // mid of the last day
+        let today = 10 * 86_400;
+        // Rows for today and two days ago; yesterday has no row at all
+        let rows = [
+            IngestDayRow {
+                day: today - 2 * 86_400,
+                created: 5,
+            },
+            IngestDayRow {
+                day: today,
+                created: 9,
+            },
+        ];
+        let days = fill_ingest_days(&rows, now);
+        assert_eq!(days.len(), 7);
+        assert_eq!(days[0].0, today - 6 * 86_400);
+        assert_eq!(days[6].0, today);
+        for pair in days.windows(2) {
+            assert_eq!(pair[1].0, pair[0].0 + 86_400);
+        }
+        // The skipped day is zero; the present days carry their counts
+        assert_eq!(days[4], (today - 2 * 86_400, 5));
+        assert_eq!(days[5], (today - 86_400, 0));
+        assert_eq!(days[6], (today, 9));
+        let ingest_max = days.iter().map(|(_, count)| *count).max().unwrap_or(0);
+        assert_eq!(ingest_max, 9);
     }
 
-    /// A `HashMap` keeps only the last value of a repeating key, which broke
-    /// the proxy list's multi-select status filter.
     #[test]
     fn query_pairs_keep_every_value_of_a_repeating_key() {
         use axum::extract::Query;
@@ -1236,17 +1596,16 @@ mod tests {
             pairs.all("status").collect::<Vec<_>>(),
             vec!["unknown", "alive", "quarantine"]
         );
-        // Single-valued lookups keep HashMap-like semantics.
+        // Single-valued lookups keep HashMap-like semantics
         assert_eq!(pairs.get("page").map(String::as_str), Some("2"));
         assert_eq!(pairs.get("missing"), None);
 
-        // The old FormMap behavior, for contrast: last value wins.
+        // For contrast: `FormMap` keeps only the last value
         let Query(map) = Query::<FormMap>::try_from_uri(&uri).expect("query parses");
         assert_eq!(map.get("status").map(String::as_str), Some("quarantine"));
     }
 
-    /// The language the shared form-validation helpers translate with: the
-    /// embedded catalogs, without touching a locales directory.
+    /// The embedded catalogs, without touching a locales directory.
     fn test_lang() -> Lang {
         crate::admin::i18n::Locales::load(std::path::Path::new("/nonexistent")).default_lang()
     }
@@ -1258,12 +1617,11 @@ mod tests {
     fn pipeline_from_form_accepts_raw_json_and_reports_bad_input() {
         let lang = test_lang();
 
-        // No mode field = raw mode; an empty textarea stores no pipeline.
+        // No mode field = raw mode; an empty textarea stores no pipeline
         let mut errors = Vec::new();
         assert_eq!(pipeline_from_form(&[], &lang, &mut errors), None);
         assert!(errors.is_empty(), "{errors:?}");
 
-        // A well-formed minimal document is accepted verbatim.
         let form = vec![("pipeline".to_string(), r#"{"version": 1}"#.to_string())];
         let mut errors = Vec::new();
         let pipeline = pipeline_from_form(&form, &lang, &mut errors);
@@ -1273,8 +1631,7 @@ mod tests {
             Some(&serde_json::json!({ "version": 1 }))
         );
 
-        // Broken JSON is reported on the pipeline field (the message
-        // carries the localized prefix plus the serde detail).
+        // Broken JSON is reported on the pipeline field
         let form = vec![("pipeline".to_string(), "{oops".to_string())];
         let mut errors = Vec::new();
         assert_eq!(pipeline_from_form(&form, &lang, &mut errors), None);
@@ -1282,9 +1639,17 @@ mod tests {
         assert_eq!(errors[0].0, "pipeline");
         assert!(errors[0].1.contains("key must be a string"), "{errors:?}");
 
-        // The cap fires on the raw text (what the textarea holds), before
-        // any parse: a document over `PIPELINE_BYTES` is refused outright.
-        let form = vec![("pipeline".to_string(), "x".repeat(caps::PIPELINE_BYTES + 1))];
+        // The cap fires on the compact JSON, the measure the import path
+        // applies
+        let oversized = serde_json::json!({
+            "version": 1,
+            "rename": [{
+                "match": "x".repeat(caps::PIPELINE_BYTES),
+                "replace": "y",
+                "target": "name",
+            }],
+        });
+        let form = vec![("pipeline".to_string(), oversized.to_string())];
         let mut errors = Vec::new();
         assert_eq!(pipeline_from_form(&form, &lang, &mut errors), None);
         assert!(
@@ -1293,6 +1658,24 @@ mod tests {
                 .any(|(field, message)| field == "pipeline" && message.contains("65536")),
             "{errors:?}"
         );
+
+        // A document that fits is accepted in its pretty rendering too
+        let fits = serde_json::json!({
+            "version": 1,
+            "rename": [{
+                "match": "chrome",
+                "replace": "firefox",
+                "target": "name",
+            }],
+        });
+        let form = vec![("pipeline".to_string(), fits.to_string())];
+        let mut errors = Vec::new();
+        assert_eq!(
+            pipeline_from_form(&form, &lang, &mut errors),
+            Some(fits.clone()),
+            "{errors:?}"
+        );
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     /// Builder mode: an empty widget emits nothing, a filled row is
@@ -1304,13 +1687,12 @@ mod tests {
         let lang = test_lang();
 
         // No widget rows: the generated document is only `{"version": 1}`,
-        // which the builder drops (nothing configured).
+        // which the builder drops (nothing configured)
         let form = vec![("pipeline_mode".to_string(), "builder".to_string())];
         let mut errors = Vec::new();
         assert_eq!(pipeline_from_form(&form, &lang, &mut errors), None);
         assert!(errors.is_empty(), "{errors:?}");
 
-        // One rename row generates a stored pipeline.
         let form: Vec<(String, String)> = [
             ("pipeline_mode", "builder"),
             ("ped_rename_0_match", "chrome"),
@@ -1327,7 +1709,7 @@ mod tests {
         let pipeline = pipeline.expect("a filled widget row must store a pipeline");
         assert_eq!(pipeline["rename"][0]["match"], "chrome");
 
-        // The builder ignores a stale raw textarea, as before.
+        // The builder ignores a stale raw textarea
         let form: Vec<(String, String)> = [
             ("pipeline_mode", "builder"),
             ("pipeline", "{oops"),
@@ -1345,18 +1727,327 @@ mod tests {
             errors.is_empty(),
             "the stale textarea must be ignored: {errors:?}"
         );
+
+        // Enough rows to push the generated compact JSON past the cap:
+        // refused with the builder's own oversize wording
+        let mut form: Vec<(String, String)> =
+            vec![("pipeline_mode".to_string(), "builder".to_string())];
+        for i in 0..256usize {
+            form.push((format!("ped_rename_{i}_match"), "x".repeat(300)));
+            form.push((format!("ped_rename_{i}_replace"), "y".to_string()));
+            form.push((format!("ped_rename_{i}_target"), "name".to_string()));
+        }
+        let mut errors = Vec::new();
+        assert_eq!(pipeline_from_form(&form, &lang, &mut errors), None);
+        assert!(
+            errors
+                .iter()
+                .any(|(field, message)| field == "pipeline" && message.contains("65536")),
+            "{errors:?}"
+        );
     }
 
-    /// The slug rules are shared and compiled once: the same format rules
-    /// the import path applies, matched against a `LazyLock` regex.
+    /// A mistyped cap is reported from the field that holds it, and the
+    /// rest of the pipeline is still checked: one unreadable value must
+    /// not mask the problems around it.
     #[test]
-    fn slug_re_holds_the_shared_format_rules() {
-        assert!(SLUG_RE.is_match("ab"));
-        assert!(SLUG_RE.is_match("a-b_c9"));
-        assert!(!SLUG_RE.is_match("a")); // too short
-        assert!(!SLUG_RE.is_match("-ab")); // must start alphanumeric
-        assert!(!SLUG_RE.is_match("a b")); // space outside the charset
-        assert!(!SLUG_RE.is_match(&"a".repeat(65))); // too long
-        assert!(SLUG_RE.is_match(&"a".repeat(64)));
+    fn pipeline_from_form_reports_a_mistyped_cap_from_the_field() {
+        let lang = test_lang();
+        let form: Vec<(String, String)> = [
+            ("pipeline_mode", "builder"),
+            ("ped_limit", "set"),
+            ("ped_limit_count", "many"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let mut errors = Vec::new();
+        assert_eq!(pipeline_from_form(&form, &lang, &mut errors), None);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].0, "pipeline");
+        assert!(errors[0].1.contains("many"), "{errors:?}");
+    }
+
+    /// The slug rules are shared: the same format rules the import path
+    /// applies, checked by a plain predicate.
+    #[test]
+    fn slug_rules_hold_the_shared_format_rules() {
+        assert!(is_valid_slug("ab"));
+        assert!(is_valid_slug("a-b_c9"));
+        assert!(!is_valid_slug("a")); // too short
+        assert!(!is_valid_slug("-ab")); // must start alphanumeric
+        assert!(!is_valid_slug("a b")); // space outside the charset
+        assert!(!is_valid_slug(&"a".repeat(65))); // too long
+        assert!(is_valid_slug(&"a".repeat(64)));
+    }
+
+    /// The uniqueness half of the shared slug validation, against a stub
+    /// lookup: the row found is free when it is the row being edited,
+    /// taken when it belongs to another row, and a failed lookup counts
+    /// as free (the table's UNIQUE constraint still holds at save time).
+    #[tokio::test]
+    async fn validate_slug_judges_uniqueness_from_the_lookup_row() {
+        struct Row(&'static str);
+        impl RowId for Row {
+            fn row_id(&self) -> &str {
+                self.0
+            }
+        }
+        let found =
+            |row: Option<Row>| std::future::ready::<fumox_core::Result<Option<Row>>>(Ok(row));
+        let lang = test_lang();
+
+        let mut errors = Vec::new();
+        let slug = validate_slug(
+            "same",
+            Some("row-1"),
+            &lang,
+            &mut errors,
+            found(Some(Row("row-1"))),
+        )
+        .await;
+        assert_eq!(slug, Some("same".to_string()));
+        assert!(errors.is_empty(), "{errors:?}");
+
+        let mut errors = Vec::new();
+        validate_slug(
+            "taken",
+            Some("row-1"),
+            &lang,
+            &mut errors,
+            found(Some(Row("row-2"))),
+        )
+        .await;
+        assert_eq!(
+            errors,
+            vec![("slug".to_string(), lang.t("val.slug_taken").to_string())]
+        );
+
+        let mut errors = Vec::new();
+        validate_slug(
+            "any",
+            Some("row-1"),
+            &lang,
+            &mut errors,
+            std::future::ready::<fumox_core::Result<Option<Row>>>(Err(fumox_core::Error::Config(
+                "db down".into(),
+            ))),
+        )
+        .await;
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// The credential mask is a fixed shape: three leading characters
+    /// plus a fixed tail, a short value hidden entirely. The prefix is
+    /// counted in characters, so a non-ASCII secret keeps three of them
+    /// and never splits one in half.
+    #[test]
+    fn mask_secret_keeps_a_three_character_prefix() {
+        assert_eq!(mask_secret(""), "");
+        assert_eq!(mask_secret("abc"), "••••");
+        assert_eq!(mask_secret("abcd"), "abc…••••");
+        assert_eq!(mask_secret("abcdef"), "abc…••••");
+        assert_eq!(mask_secret("ключ"), "клю…••••");
+        assert_eq!(mask_secret("日本語のトークン"), "日本語…••••");
+        assert_eq!(mask_secret("鍵"), "••••");
+    }
+
+    /// The split aggregates bucket every proxy status: the per-status SUM
+    /// predicates are generated from `ProxyStatus::all()`, so a row's
+    /// buckets always sum to its total. A status missing from the
+    /// predicates (or a row struct missing the column) breaks the sum
+    /// here instead of silently disappearing from the dashboard.
+    #[tokio::test]
+    async fn the_dashboard_splits_bucket_every_status() {
+        let (_dir, state) = crate::admin::test_admin_state(
+            fumox_core::config::AdminConfig::default(),
+            Default::default(),
+        )
+        .await;
+        let pool = state.pool.clone();
+
+        // One proxy of every status, split over two schemes and two
+        // countries, all linked to one source (the per-source table joins
+        // through the links)
+        sqlx::query(
+            "INSERT INTO sources (id, name, url, enabled, created_at, updated_at)
+             VALUES ('src-1', 'one', 'https://one.example/list', 1, 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (index, status) in ProxyStatus::all().iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO proxies (fingerprint, scheme, name, host, port, credential, status, geo_country, created_at, updated_at)
+                 VALUES (?, ?, ?, 'h.example.com', 443, 'c', ?, ?, 1, 1)",
+            )
+            .bind(format!("fp-{index}"))
+            .bind(if index % 2 == 0 { "vless" } else { "ss" })
+            .bind(format!("p-{index}"))
+            .bind(status.as_str())
+            .bind(if index % 2 == 0 { "DE" } else { "FR" })
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO proxy_source_links (proxy_id, source_id, seen_at)
+                 VALUES ((SELECT id FROM proxies WHERE fingerprint = ?), 'src-1', 1)",
+            )
+            .bind(format!("fp-{index}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let scheme_bucket = |row: &SchemeSplitRow, status: &str| match status {
+            "unknown" => row.unknown,
+            "alive" => row.alive,
+            "ready" => row.ready,
+            "quarantine" => row.quarantine,
+            "removed" => row.removed,
+            other => unreachable!("every ProxyStatus needs a bucket column: {other}"),
+        };
+        let country_bucket = |row: &CountrySplitRow, status: &str| match status {
+            "unknown" => row.unknown,
+            "alive" => row.alive,
+            "ready" => row.ready,
+            "quarantine" => row.quarantine,
+            "removed" => row.removed,
+            other => unreachable!("every ProxyStatus needs a bucket column: {other}"),
+        };
+        let source_bucket = |row: &SourceStatRow, status: &str| match status {
+            "unknown" => row.unknown,
+            "alive" => row.alive,
+            "ready" => row.ready,
+            "quarantine" => row.quarantine,
+            "removed" => row.removed,
+            other => unreachable!("every ProxyStatus needs a bucket column: {other}"),
+        };
+
+        let schemes = scheme_split(&pool).await.unwrap();
+        for row in &schemes {
+            let bucketed: i64 = ProxyStatus::all()
+                .iter()
+                .map(|status| scheme_bucket(row, status.as_str()))
+                .sum();
+            assert_eq!(
+                bucketed, row.total,
+                "scheme {} must bucket every proxy",
+                row.value
+            );
+        }
+        let countries = country_split(&pool, i64::MAX).await.unwrap();
+        for row in &countries {
+            let bucketed: i64 = ProxyStatus::all()
+                .iter()
+                .map(|status| country_bucket(row, status.as_str()))
+                .sum();
+            assert_eq!(
+                bucketed, row.total,
+                "country {:?} must bucket every proxy",
+                row.value
+            );
+        }
+        let sources = source_health_split(&pool).await.unwrap();
+        assert_eq!(sources.len(), 1);
+        for row in &sources {
+            let bucketed: i64 = ProxyStatus::all()
+                .iter()
+                .map(|status| source_bucket(row, status.as_str()))
+                .sum();
+            assert_eq!(
+                bucketed, row.total,
+                "source {} must bucket every proxy",
+                row.name
+            );
+            // The oldest-ready stamp rides the same bound parameters
+            assert!(row.oldest_ready_at.is_some(), "{row:?}");
+        }
+        for status in ProxyStatus::all() {
+            let counted: i64 = schemes
+                .iter()
+                .map(|row| scheme_bucket(row, status.as_str()))
+                .sum();
+            assert_eq!(
+                counted,
+                1,
+                "status {} must land in a bucket",
+                status.as_str()
+            );
+        }
+    }
+
+    /// The fastest-proxies top includes only ready rows that have a speed
+    /// measurement, fastest first; an unmeasured ready row and a fast
+    /// non-ready row must not appear.
+    #[tokio::test]
+    async fn the_dashboard_fastest_top_uses_measured_ready_rows_only() {
+        let (_dir, state) = crate::admin::test_admin_state(
+            fumox_core::config::AdminConfig::default(),
+            Default::default(),
+        )
+        .await;
+        let pool = state.pool.clone();
+        sqlx::query(
+            "INSERT INTO sources (id, name, url, enabled, created_at, updated_at)
+             VALUES ('src-fast', 'fast', 'https://fast.example/list', 1, 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (fp, status, speed) in [
+            ("fp-slow", "ready", Some(2.5)),
+            ("fp-fast", "ready", Some(88.8)),
+            ("fp-no-speed", "ready", None),
+            ("fp-alive-fast", "alive", Some(99.9)),
+        ] {
+            sqlx::query(
+                "INSERT INTO proxies (fingerprint, scheme, name, host, port, credential, status, speed_mbps, created_at, updated_at)
+                 VALUES (?, 'vless', ?, 'h.example.com', 443, 'c', ?, ?, 1, 1)",
+            )
+            .bind(fp)
+            .bind(fp)
+            .bind(status)
+            .bind(speed)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO proxy_source_links (proxy_id, source_id, seen_at)
+                 VALUES ((SELECT id FROM proxies WHERE fingerprint = ?), 'src-fast', 1)",
+            )
+            .bind(fp)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let headers = HeaderMap::new();
+        let mut conn = pool.acquire().await.unwrap();
+        let (_, fastest, _, _) = dashboard_splits(&state, &headers, &mut conn, 10)
+            .await
+            .unwrap();
+        let names: Vec<&str> = fastest.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, vec!["fp-fast", "fp-slow"]);
+    }
+
+    /// The dashboard's SQL carries no status string literals: every
+    /// status value is generated from `ProxyStatus::all()` and bound as a
+    /// parameter, so a new status cannot be missed by a query the enum
+    /// does not know about.
+    #[test]
+    fn the_dashboard_sql_carries_no_status_literals() {
+        let source = include_str!("mod.rs");
+        for status in ProxyStatus::all() {
+            for predicate in [
+                format!("status = '{}'", status.as_str()),
+                format!("status IN ('{}'", status.as_str()),
+            ] {
+                assert!(
+                    !source.contains(&predicate),
+                    "the dashboard SQL must bind {predicate:?}, not inline it"
+                );
+            }
+        }
     }
 }

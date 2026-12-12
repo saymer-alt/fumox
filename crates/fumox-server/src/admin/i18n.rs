@@ -1,35 +1,30 @@
 //! Admin panel internationalization.
 //!
 //! Message catalogs live in external TOML files, one file per language,
-//! file name (without extension) is the language code: `locales/ru.toml`,
-//! `locales/en.toml`, … The directory is `[admin].locales_dir` (default
-//! `locales/`, relative to the working directory). Dropping a new file into
-//! the directory and restarting the server adds a language, no rebuild.
-//!
-//! The shipped `ru`/`en` catalogs are also compiled into the binary as a
-//! fallback, so a bare binary without a locales directory still renders the
-//! panel. Files on disk override the embedded copy of the same language.
-//!
-//! The UI language is stored in the plain `fumox_lang` cookie; the login
-//! screen (`?lang=` query parameter) and the topbar switcher
-//! (`/admin/set-lang`) set it. The default language is Russian when its
-//! catalog is loaded, otherwise the first available one.
-//!
-//! Templates access messages through `t("key")` and `lang_code()` helpers
-//! that the [`impl_i18n`] macro adds to every template struct carrying a
-//! `lang: Lang` field. Messages injected from Rust (toasts, validation,
-//! badges) are translated with [`Lang::t`] at the call site.
+//! file name (without extension) is the language code. The directory is
+//! `[admin].locales_dir` (default `locales/`, relative to the working
+//! directory): dropping a file in and restarting adds a language, no
+//! rebuild. The shipped `ru`/`en` catalogs are also embedded as a fallback,
+//! and a disk file overrides the embedded copy of the same language
+//! **key by key**, so a partial file translates only what it names instead
+//! of emptying the language. The UI language travels in the plain
+//! `fumox_lang` cookie, set by the login screen's `?lang=` and
+//! `/admin/set-lang`; the default language is Russian when its catalog is
+//! loaded, otherwise the first available one. Templates reach the messages
+//! through the helpers the [`impl_i18n`] macro adds; messages injected
+//! from Rust (toasts, validation, badges) are translated with [`Lang::t`]
+//! at the call site.
 
-use axum::http::{HeaderMap, header};
+use crate::admin::AdminState;
+use axum::extract::{Form, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
 /// Language cookie name. The value is not signed: it only selects UI text.
 pub const LANG_COOKIE: &str = "fumox_lang";
-
-/// Language cookie lifetime: one year.
-const LANG_MAX_AGE_SECS: u64 = 365 * 24 * 3600;
 
 /// Catalogs compiled into the binary: the fallback when the locales
 /// directory is absent or does not contain a given language.
@@ -46,8 +41,9 @@ const LANG_NAME_KEY: &str = "lang.name";
 const PREFERRED_DEFAULT: &str = "ru";
 
 /// Every message catalog known to the server. Built once at startup from
-/// the embedded catalogs plus the `*.toml` files of the locales directory
-/// (disk wins over embedded for the same language code).
+/// the embedded catalogs plus the `*.toml` files of the locales directory.
+/// A disk file overlays the embedded catalog of the same language key by
+/// key (the disk text wins, the keys it omits keep the embedded text).
 pub struct Locales {
     catalogs: BTreeMap<String, Arc<HashMap<String, String>>>,
     default_code: String,
@@ -58,63 +54,22 @@ pub struct Locales {
 
 impl Locales {
     /// Load catalogs: embedded first, then every `<code>.toml` in `dir`.
-    /// Unreadable or malformed files are logged and skipped.
+    /// Unreadable or malformed files are logged and skipped; a `dir` that
+    /// cannot be read at all (missing, or present but inaccessible) falls
+    /// back to the embedded catalogs too. A disk file is merged **per key**
+    /// onto the embedded catalog of the same language: the file's text wins
+    /// for the keys it defines, the embedded text survives for the keys it
+    /// omits, so a partial file translates only what it names.
     pub fn load(dir: &Path) -> Self {
-        let mut catalogs: BTreeMap<String, Arc<HashMap<String, String>>> = BTreeMap::new();
-        for (code, text) in EMBEDDED_LOCALES {
-            match parse_catalog(text) {
-                Ok(messages) => {
-                    catalogs.insert((*code).to_string(), Arc::new(messages));
-                }
-                Err(err) => {
-                    tracing::error!(code, error = %err, "embedded locale failed to parse");
-                }
-            }
-        }
-
-        match std::fs::read_dir(dir) {
-            Ok(entries) => {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
-                        continue;
-                    }
-                    let Some(code) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                        continue;
-                    };
-                    let code = code.trim().to_ascii_lowercase();
-                    if code.is_empty() {
-                        continue;
-                    }
-                    match std::fs::read_to_string(&path)
-                        .map_err(|err| err.to_string())
-                        .and_then(|text| parse_catalog(&text))
-                    {
-                        Ok(messages) => {
-                            tracing::info!(code = %code, path = %path.display(), "locale loaded");
-                            catalogs.insert(code, Arc::new(messages));
-                        }
-                        Err(err) => {
-                            tracing::error!(path = %path.display(), error = %err, "locale file skipped");
-                        }
-                    }
-                }
-            }
-            Err(_) => {
-                tracing::info!(
-                    dir = %dir.display(),
-                    "locales directory not found, using embedded catalogs"
-                );
-            }
-        }
-
+        let mut catalogs = embedded_catalogs_map();
+        merge_disk_catalogs(&mut catalogs, dir);
         Self::from_catalogs(catalogs)
     }
 
     /// Build the registry from an already-parsed set of catalogs.
     fn from_catalogs(catalogs: BTreeMap<String, Arc<HashMap<String, String>>>) -> Self {
         // Default language: Russian when available, else the first code
-        // (BTreeMap keeps the order deterministic).
+        // (BTreeMap keeps the order deterministic)
         let default_code = if catalogs.contains_key(PREFERRED_DEFAULT) {
             PREFERRED_DEFAULT.to_string()
         } else {
@@ -157,26 +112,24 @@ impl Locales {
         }
     }
 
-    /// The default language.
     pub fn default_lang(&self) -> Lang {
         self.resolve(&self.default_code)
     }
 
-    /// Resolve the UI language from the `fumox_lang` cookie.
+    /// Resolve the UI language from the `fumox_lang` cookie. A
+    /// quoted-string value (`RFC 6265` allows the cookie-value in
+    /// `DQUOTE`s) is read with the quotes stripped.
     pub fn lang_from_headers(&self, headers: &HeaderMap) -> Lang {
-        for cookie_header in headers.get_all(header::COOKIE).iter() {
-            let Ok(text) = cookie_header.to_str() else {
-                continue;
-            };
-            for pair in text.split(';') {
-                if let Some((name, value)) = pair.trim().split_once('=')
-                    && name.trim() == LANG_COOKIE
-                {
-                    return self.resolve(value.trim());
-                }
+        match super::cookie_value(headers, LANG_COOKIE) {
+            Some(value) => {
+                let value = value
+                    .strip_prefix('"')
+                    .and_then(|stripped| stripped.strip_suffix('"'))
+                    .unwrap_or(value);
+                self.resolve(value)
             }
+            None => self.default_lang(),
         }
-        self.default_lang()
     }
 
     /// `(code, native name)` pairs for the language switchers.
@@ -189,6 +142,123 @@ impl Locales {
     pub fn contains(&self, code: &str) -> bool {
         self.catalogs
             .contains_key(&code.trim().to_ascii_lowercase())
+    }
+}
+
+/// Parse the catalogs compiled into the binary.
+fn embedded_catalogs_map() -> BTreeMap<String, Arc<HashMap<String, String>>> {
+    let mut catalogs = BTreeMap::new();
+    for (code, text) in EMBEDDED_LOCALES {
+        match parse_catalog(text) {
+            Ok(messages) => {
+                catalogs.insert((*code).to_string(), Arc::new(messages));
+            }
+            Err(err) => {
+                tracing::error!(code, error = %err, "embedded locale failed to parse");
+            }
+        }
+    }
+    catalogs
+}
+
+/// Merge the `*.toml` files of `dir` onto the built-in catalogs; a `dir`
+/// that cannot be read at all (missing, or present but inaccessible)
+/// leaves the embedded catalogs as they are (the error handling below
+/// distinguishes the missing-directory case from any other read error).
+fn merge_disk_catalogs(catalogs: &mut BTreeMap<String, Arc<HashMap<String, String>>>, dir: &Path) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            tracing::info!(
+                dir = %dir.display(),
+                "locales directory not found, using embedded catalogs"
+            );
+            return;
+        }
+        Err(err) => {
+            // The directory exists but cannot be read (permissions, a
+            // file standing in its place): every extra language the
+            // operator dropped there is silently unavailable, so this
+            // is a warning, not the expected no-directory case
+            tracing::warn!(
+                dir = %dir.display(),
+                error = %err,
+                "locales directory unreadable, using embedded catalogs"
+            );
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        load_disk_file(catalogs, &entry.path());
+    }
+}
+
+/// Load one disk catalog onto the built-in ones: vet the language code in
+/// the file name, read and parse the file, overlay it per key. A file
+/// that cannot be read or parsed is logged and skipped.
+fn load_disk_file(catalogs: &mut BTreeMap<String, Arc<HashMap<String, String>>>, path: &Path) {
+    if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+        return;
+    }
+    let Some(code) = disk_language_code(path) else {
+        return;
+    };
+    match std::fs::read_to_string(path)
+        .map_err(|err| err.to_string())
+        .and_then(|text| parse_catalog(&text))
+    {
+        Ok(messages) => {
+            tracing::info!(code = %code, path = %path.display(), "locale loaded");
+            let merged = merge_into_base(catalogs.get(&code), messages);
+            catalogs.insert(code, Arc::new(merged));
+        }
+        Err(err) => {
+            tracing::error!(path = %path.display(), error = %err, "locale file skipped");
+        }
+    }
+}
+
+/// The vetted language code of a locale file name: the trimmed,
+/// lower-cased file stem. `None` when the stem is empty (skipped
+/// silently) or holds characters a language code cannot (logged as
+/// skipped). The code travels into the switcher's request (`?lang=` on
+/// the login form) and the cookie value, so `..toml` or `w%20w.toml`
+/// must not smuggle anything into either.
+fn disk_language_code(path: &Path) -> Option<String> {
+    let code = path.file_stem()?.to_str()?.trim().to_ascii_lowercase();
+    if code.is_empty() {
+        return None;
+    }
+    if !code
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        tracing::warn!(
+            code = %code,
+            path = %path.display(),
+            "locale file skipped: invalid language code"
+        );
+        return None;
+    }
+    Some(code)
+}
+
+/// Overlay a disk catalog onto the built-in one of the same language.
+///
+/// The disk file wins per key; the keys it does not define keep the
+/// built-in text. `base` is `None` for a language the binary does not ship
+/// (a file that adds one): the file is then the whole catalog.
+fn merge_into_base(
+    base: Option<&Arc<HashMap<String, String>>>,
+    overlay: HashMap<String, String>,
+) -> HashMap<String, String> {
+    match base {
+        Some(base) => {
+            let mut merged = (**base).clone();
+            merged.extend(overlay);
+            merged
+        }
+        None => overlay,
     }
 }
 
@@ -237,11 +307,12 @@ impl Lang {
     /// instead of pre-rendered text. A missing catalog entry renders as the
     /// key itself (like [`Lang::t`]), with the arguments substituted in.
     pub fn t_args(&self, key: &str, args: &[String]) -> String {
-        let mut text = self.t(key).to_string();
-        for (idx, arg) in args.iter().enumerate() {
-            text = text.replace(&format!("{{{idx}}}"), arg);
-        }
-        text
+        let indexed: Vec<(String, &str)> = args
+            .iter()
+            .enumerate()
+            .map(|(idx, arg)| (idx.to_string(), arg.as_str()))
+            .collect();
+        self.substitute(self.t(key), &indexed)
     }
 
     /// Translate a message key and substitute named arguments `{name}`,
@@ -251,17 +322,76 @@ impl Lang {
     /// argument (e.g. the file path on the settings screens); positional
     /// `t_args` is the right tool when the phrase lists several values.
     pub fn t_named(&self, key: &str, args: &[(&str, String)]) -> String {
-        let mut text = self.t(key).to_string();
-        for (name, value) in args {
-            text = text.replace(&format!("{{{name}}}"), value);
+        let named: Vec<(String, &str)> = args
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), value.as_str()))
+            .collect();
+        self.substitute(self.t(key), &named)
+    }
+
+    /// One-pass substitution over `template`: every `{name}` placeholder
+    /// is replaced by its argument at the moment it is met, an unknown
+    /// name (and an unclosed brace) is copied through verbatim. One pass
+    /// over the original template is the whole contract: an argument that
+    /// itself contains `{…}` is inserted literally and never re-scanned,
+    /// which a sequential `String::replace` cascade could not guarantee.
+    fn substitute(&self, template: &str, args: &[(String, &str)]) -> String {
+        let mut out = String::with_capacity(template.len());
+        let mut rest = template;
+        while let Some(open) = rest.find('{') {
+            out.push_str(&rest[..open]);
+            let tail = &rest[open..];
+            match tail[1..].find('}') {
+                Some(close) => {
+                    let name = &tail[1..1 + close];
+                    match args.iter().find(|(key, _)| key == name) {
+                        Some((_, value)) => out.push_str(value),
+                        None => out.push_str(&tail[..close + 2]),
+                    }
+                    rest = &tail[close + 2..];
+                }
+                // No closing brace: the rest is not a placeholder
+                None => {
+                    out.push_str(tail);
+                    rest = "";
+                }
+            }
         }
-        text
+        out.push_str(rest);
+        out
     }
 }
 
-/// `Set-Cookie` header value persisting the language choice.
+/// `Set-Cookie` header value persisting the language choice (shared
+/// builder in `super`, the one source of the attributes and the lifetime).
 pub fn lang_cookie(code: &str) -> String {
-    format!("{LANG_COOKIE}={code}; Path=/; HttpOnly; SameSite=Lax; Max-Age={LANG_MAX_AGE_SECS}")
+    super::preference_cookie(LANG_COOKIE, code)
+}
+
+/// Language switch: persists the choice in the `fumox_lang` cookie and
+/// redirects back to `next` (validated by [`crate::admin::admin_next`],
+/// admin-surface paths only, no open redirect). Endpoint:
+/// `/admin/set-lang`, an authenticated POST under the auth+CSRF nest (see
+/// the route group in `crate::admin::router`). The login screen has no
+/// session yet and switches through `?lang=` on the login form instead
+/// (`auth::login_form`).
+pub async fn set_lang(
+    State(state): State<AdminState>,
+    Form(params): Form<HashMap<String, String>>,
+) -> Response {
+    let lang = params
+        .get("lang")
+        .map(|value| state.locales.resolve(value))
+        .unwrap_or_else(|| state.locales.default_lang());
+    let next = super::admin_next(&params);
+    (
+        StatusCode::SEE_OTHER,
+        [
+            (header::SET_COOKIE, lang_cookie(lang.code())),
+            (header::LOCATION, next),
+        ],
+    )
+        .into_response()
 }
 
 /// Add the shared template helpers to a template struct that carries a
@@ -270,9 +400,16 @@ pub fn lang_cookie(code: &str) -> String {
 /// warnings: which helpers a template actually calls is only known to
 /// askama.
 ///
+/// The macro covers the translation helpers only. The presentation helpers
+/// (status labels, proxy names, timestamps) live in
+/// [`crate::admin::presentation`] and are wired into the same structs by
+/// [`crate::admin::presentation::impl_presentation`], which this macro
+/// invokes.
+///
 /// Form templates that additionally carry an `errors: Vec<(String, String)>`
 /// field use the `impl_i18n!(Type, errors)` form, which adds `error_for`
-/// for the per-field validation messages.
+/// for the per-field validation messages and the ARIA attributes that
+/// bind a message to its control.
 macro_rules! impl_i18n {
     ($ty:ty, errors) => {
         impl_i18n!($ty);
@@ -284,6 +421,35 @@ macro_rules! impl_i18n {
                     .iter()
                     .find(|(f, _)| f == field)
                     .map(|(_, m)| m.as_str())
+            }
+
+            /// The ARIA attributes of a control whose field carries a
+            /// validation error: the message is referenced by id and the
+            /// control is marked invalid. Empty for a field without an
+            /// error, so a form that validated carries no ARIA noise.
+            ///
+            /// The field name is a literal of the template, never user
+            /// input, so the result is safe to render as raw markup.
+            #[allow(dead_code)]
+            fn error_attrs(&self, field: &str) -> String {
+                if self.error_for(field).is_some() {
+                    format!(" aria-describedby=\"err-{field}\" aria-invalid=\"true\"")
+                } else {
+                    String::new()
+                }
+            }
+
+            /// The ARIA attributes of a group of controls (a fieldset of
+            /// checkboxes): the message is referenced by id, but the group
+            /// as a whole is not marked invalid, since the offending
+            /// control inside it is not known.
+            #[allow(dead_code)]
+            fn describedby(&self, field: &str) -> String {
+                if self.error_for(field).is_some() {
+                    format!(" aria-describedby=\"err-{field}\"")
+                } else {
+                    String::new()
+                }
             }
         }
     };
@@ -305,47 +471,8 @@ macro_rules! impl_i18n {
             fn lang_code(&self) -> &str {
                 self.lang.code()
             }
-            /// Localized display label for a proxy status (e.g. *alive*),
-            /// so every status badge renders in the page language,
-            /// including htmx-swapped fragments. Unknown values fall
-            /// through to *unknown*, mirroring the template chains.
-            #[allow(dead_code)]
-            fn status_label(&self, status: &str) -> String {
-                let key = match status {
-                    "alive" => "common.status_alive",
-                    "ready" => "common.status_ready",
-                    "quarantine" => "common.status_quarantine",
-                    "removed" => "common.status_removed",
-                    _ => "common.status_unknown",
-                };
-                self.lang.t(key).to_string()
-            }
-            /// Display name of a proxy: the source-provided name, or the
-            /// server address when the source sent none, an empty name
-            /// would render an empty, unclickable-looking link. Whitespace
-            /// only counts as empty: it displays as nothing.
-            #[allow(dead_code)]
-            fn display_name(&self, name: &str, host: &str, port: &i64) -> String {
-                if name.trim().is_empty() {
-                    format!("{host}:{port}")
-                } else {
-                    name.to_string()
-                }
-            }
-            /// Render a Unix timestamp as a `<time class="ts">` element
-            /// (see [`crate::admin::handlers::fmt_ts_element`]); the
-            /// template emits it through `| safe`.
-            #[allow(dead_code)]
-            fn ts(&self, ts: &i64) -> String {
-                crate::admin::handlers::fmt_ts_element(*ts)
-            }
-            /// [`Self::ts`] for optional timestamps; `None` renders the en
-            /// dash used across the admin tables (plain text, no element).
-            #[allow(dead_code)]
-            fn opt_ts(&self, ts: &Option<i64>) -> String {
-                crate::admin::handlers::fmt_opt_ts_element(*ts)
-            }
         }
+        crate::admin::presentation::impl_presentation!($ty);
     };
 }
 pub(crate) use impl_i18n;
@@ -368,6 +495,26 @@ mod tests {
             .collect()
     }
 
+    /// The `{…}` placeholder names of one message, in order of
+    /// appearance, with repeats. Same scanning rules as
+    /// [`Lang::substitute`]: a brace without its closing twin is not a
+    /// placeholder and everything after it is copied through.
+    fn placeholders(template: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut rest = template;
+        while let Some(open) = rest.find('{') {
+            let tail = &rest[open..];
+            match tail[1..].find('}') {
+                Some(close) => {
+                    names.push(tail[1..1 + close].to_string());
+                    rest = &tail[close + 2..];
+                }
+                None => break,
+            }
+        }
+        names
+    }
+
     #[test]
     fn embedded_catalogs_parse_and_share_the_same_keys() {
         let catalogs = embedded_catalogs();
@@ -385,7 +532,7 @@ mod tests {
                 assert!(catalog.contains_key(key), "key {key} missing in {code}");
             }
         }
-        // Every language describes itself for the switcher.
+        // Every language describes itself for the switcher
         for (code, catalog) in &catalogs {
             assert!(
                 catalog.contains_key(LANG_NAME_KEY),
@@ -395,7 +542,7 @@ mod tests {
         // The probe banner's recommendation labels and the idle factor
         // are resolved through the catalog, so every one of them must
         // exist in both languages and actually be translated (an
-        // unresolved key echoes itself).
+        // unresolved key echoes itself)
         for key in [
             "probe.rec_sample_size",
             "probe.rec_cycle_interval_secs",
@@ -408,6 +555,40 @@ mod tests {
                     .unwrap_or_else(|| panic!("{key} missing in {code}"));
                 assert_ne!(text, key, "{key} is untranslated in {code}");
             }
+        }
+        // The same for the keys the Rust side looks up by value: a status
+        // badge renders through them
+        for key in rust_side_keys() {
+            for (code, catalog) in &catalogs {
+                let text = catalog
+                    .get(key)
+                    .unwrap_or_else(|| panic!("{key} missing in {code}"));
+                assert_ne!(text, key, "{key} is untranslated in {code}");
+            }
+        }
+        // The en/ru pair must also agree on the placeholder names of
+        // every key, repeats included: a translation that drops,
+        // renames or duplicates a `{…}` renders the argument raw (or
+        // binds it in the wrong spot). Sorted lists keep the comparison
+        // order-insensitive while still counting repeated names
+        let by_code = |code: &str| {
+            &catalogs
+                .iter()
+                .find(|(c, _)| c == code)
+                .unwrap_or_else(|| panic!("embedded {code} catalog"))
+                .1
+        };
+        let (en, ru) = (by_code("en"), by_code("ru"));
+        for (key, en_text) in en {
+            let mut en_names = placeholders(en_text);
+            let mut ru_names =
+                placeholders(ru.get(key).unwrap_or_else(|| panic!("{key} missing in ru")));
+            en_names.sort();
+            ru_names.sort();
+            assert_eq!(
+                en_names, ru_names,
+                "placeholder mismatch for {key} between en and ru"
+            );
         }
     }
 
@@ -426,37 +607,84 @@ mod tests {
         assert_eq!(locales.resolve("EN").code(), "en");
         assert_eq!(locales.resolve("fr").code(), "ru");
         assert_eq!(locales.resolve("").code(), "ru");
-        // Translation follows the resolved catalog.
+        // Translation follows the resolved catalog
         assert_eq!(locales.resolve("en").t("nav.dashboard"), "Dashboard");
         assert_eq!(locales.resolve("fr").t("nav.dashboard"), "Обзор");
-        // Unknown keys echo themselves.
+        // Unknown keys echo themselves
         assert_eq!(locales.resolve("en").t("no.such.key"), "no.such.key");
     }
 
     #[test]
     fn t_args_substitutes_positional_arguments() {
-        let locales = Locales::load(Path::new("/nonexistent-locales-dir"));
-        let args = vec!["rename[0]".to_string(), "z".to_string()];
+        // The substitution contract is pinned on a synthetic catalog
+        // (same pattern as `disk_files_add_and_override_languages`), so
+        // the test does not move whenever a shipped phrase is reworded
+        let dir = std::env::temp_dir().join(format!(
+            "fumox-locales-args-{}",
+            fumox_core::models::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("zz.toml"),
+            "\"test.pos\" = \"A {0} B {1} C\"\n\"test.open\" = \"A {0 B\"\n",
+        )
+        .unwrap();
+        let locales = Locales::load(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let zz = locales.resolve("zz");
+
         assert_eq!(
-            locales.resolve("ru").t_args("pipeline.unknown_flag", &args),
-            "rename[0].flags: неизвестный флаг «z»"
+            zz.t_args("test.pos", &["one".to_string(), "two".to_string()]),
+            "A one B two C"
         );
+        // A placeholder without its argument stays visible
+        assert_eq!(zz.t_args("test.pos", &["one".to_string()]), "A one B {1} C");
+        // An argument that itself carries a placeholder is inserted
+        // verbatim: the single-pass substitution never re-scans an
+        // inserted value
         assert_eq!(
-            locales.resolve("en").t_args("pipeline.unknown_flag", &args),
-            "rename[0].flags: unknown flag 'z'"
+            zz.t_args("test.pos", &["{1}".to_string(), "two".to_string()]),
+            "A {1} B two C"
         );
-        // A placeholder without its argument stays visible.
+        // An unclosed brace is copied through, not swallowed
+        assert_eq!(zz.t_args("test.open", &["one".to_string()]), "A {0 B");
+        // Unknown keys echo themselves, arguments still substituted
         assert_eq!(
-            locales
-                .resolve("en")
-                .t_args("pipeline.bad_regex", &args[..1]),
-            "rename[0].match: invalid regex: {1}"
-        );
-        // Unknown keys echo themselves, arguments still substituted.
-        assert_eq!(
-            locales.resolve("en").t_args("no.such.key", &args),
+            zz.t_args("no.such.key", &["one".to_string()]),
             "no.such.key"
         );
+
+        // The shipped catalogs keep the keys the pipeline errors ride on:
+        // presence and the placeholder count, not the wording
+        for (code, catalog) in embedded_catalogs() {
+            let text = catalog
+                .get("pipeline.unknown_flag")
+                .unwrap_or_else(|| panic!("pipeline.unknown_flag missing in {code}"));
+            assert!(
+                text.contains("{0}") && text.contains("{1}"),
+                "pipeline.unknown_flag lost a placeholder in {code}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn pipeline_unknown_target_lists_asn_in_both_languages() {
+        // The rendered text for an unknown drop target must include `asn`
+        // in the allowed list, admins see the full picture from one
+        // message (the pipeline tests pin the validator side, this pins
+        // the copy). Rendered through `t_args` exactly as the runtime
+        // error path does
+        let locales = Locales::load(Path::new("/nonexistent-locales-dir"));
+        for code in ["en", "ru"] {
+            let rendered = locales.resolve(code).t_args(
+                "pipeline.unknown_target",
+                &["drop[0]".to_string(), "foo".to_string()],
+            );
+            assert!(
+                rendered.contains("asn"),
+                "{code} locale must mention asn in allowed targets; got: {rendered:?}"
+            );
+        }
     }
 
     #[test]
@@ -466,18 +694,18 @@ mod tests {
         // The settings screens address the edited file by `{path}` so the
         // Russian and English copy can reorder around the value without
         // breaking the binding; a positional substitution would leave
-        // `{path}` visible on the rendered page.
+        // `{path}` visible on the rendered page
         let args: Vec<(&str, String)> = vec![("path", path)];
         let en = locales.resolve("en").t_named("set.editing_path", &args);
         assert_eq!(en, "Editing: /etc/fumox/app.toml");
         // Missing arguments leave their placeholder visible, same contract
         // as `t_args`, so a missing translation or a refactor that drops a
-        // placeholder is obvious instead of silently blank.
+        // placeholder is obvious instead of silently blank
         assert_eq!(
             locales.resolve("en").t_named("set.editing_path", &[]),
             "Editing: {path}"
         );
-        // Unknown keys echo themselves, names still substituted.
+        // Unknown keys echo themselves, names still substituted
         assert_eq!(
             locales.resolve("en").t_named("no.such.key", &args),
             "no.such.key"
@@ -491,15 +719,15 @@ mod tests {
             fumox_core::models::new_id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        // A brand-new language appears without any rebuild.
+        // A brand-new language appears without any rebuild
         std::fs::write(
             dir.join("de.toml"),
             "\"lang.name\" = \"Deutsch\"\n\"nav.dashboard\" = \"Armaturenbrett\"\n",
         )
         .unwrap();
-        // A disk copy overrides the embedded catalog of the same code.
+        // A disk copy overrides the embedded catalog of the same code
         std::fs::write(dir.join("en.toml"), "\"nav.dashboard\" = \"Dashboard!\"\n").unwrap();
-        // A malformed file is skipped, not fatal.
+        // A malformed file is skipped, not fatal
         std::fs::write(dir.join("broken.toml"), "\"oops\" = ").unwrap();
 
         let locales = Locales::load(&dir);
@@ -510,14 +738,40 @@ mod tests {
         assert!(locales.contains("en"));
         assert!(!locales.contains("broken"));
         assert_eq!(locales.resolve("de").t("nav.dashboard"), "Armaturenbrett");
-        // The disk file replaced the embedded English catalog entirely…
+        // The disk file wins for the key it defines…
         assert_eq!(locales.resolve("en").t("nav.dashboard"), "Dashboard!");
-        // …so keys it does not define echo themselves.
-        assert_eq!(locales.resolve("en").t("nav.logout"), "nav.logout");
-        // Switcher labels come from each catalog's lang.name.
+        // …and the keys it leaves out keep the embedded text: the merge is
+        // per key, so a partial file does not empty the language
+        assert_eq!(locales.resolve("en").t("nav.logout"), "Log out");
+        // A language the binary does not ship is the file alone
+        assert_eq!(locales.resolve("de").t("nav.logout"), "nav.logout");
+        // Switcher labels come from each catalog's lang.name
         let choices = locales.choices();
         assert!(choices.contains(&("de".to_string(), "Deutsch".to_string())));
         assert!(choices.contains(&("ru".to_string(), "Русский".to_string())));
+    }
+
+    /// A file whose stem is not a usable language code is skipped with a
+    /// warning: the code rides into the switcher links and the cookie, so
+    /// `..toml` or `de fr.toml` must not add a "language".
+    #[test]
+    fn locale_files_with_invalid_codes_are_skipped() {
+        let dir = std::env::temp_dir().join(format!(
+            "fumox-locales-code-{}",
+            fumox_core::models::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("..toml"), "\"lang.name\" = \"DotDot\"\n").unwrap();
+        std::fs::write(dir.join("de fr.toml"), "\"lang.name\" = \"X\"\n").unwrap();
+        std::fs::write(dir.join("ok-code.toml"), "\"lang.name\" = \"OK\"\n").unwrap();
+
+        let locales = Locales::load(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(!locales.contains("."));
+        assert!(!locales.contains("de fr"));
+        // A code within the accepted alphabet still loads
+        assert!(locales.contains("ok-code"));
     }
 
     #[test]
@@ -531,22 +785,91 @@ mod tests {
         assert_eq!(locales.lang_from_headers(&headers).code(), "en");
         assert_eq!(locales.lang_from_headers(&HeaderMap::new()).code(), "ru");
 
+        // The language may arrive in its own `Cookie` header, not only in
+        // a shared one: every header is scanned
+        let mut split = HeaderMap::new();
+        split.append(header::COOKIE, "other=1".parse().unwrap());
+        split.append(header::COOKIE, "fumox_lang=en".parse().unwrap());
+        assert_eq!(locales.lang_from_headers(&split).code(), "en");
+
+        // A quoted-string value reads as the bare code
+        let mut quoted = HeaderMap::new();
+        quoted.insert(header::COOKIE, "fumox_lang=\"en\"".parse().unwrap());
+        assert_eq!(locales.lang_from_headers(&quoted).code(), "en");
+
         let cookie = lang_cookie("en");
         assert!(cookie.starts_with("fumox_lang=en;"));
         assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains("SameSite=Lax"));
+        assert!(cookie.contains("Path=/"));
+        assert!(cookie.contains("Max-Age=31536000"));
     }
 
     /// Every key referenced by a template must exist in every embedded
     /// catalog, so a typo surfaces in CI instead of rendering as a raw key.
+    ///
+    /// The keys the Rust side assembles at runtime (a status label built
+    /// from a value) are invisible to the template scan: they are listed
+    /// in [`crate::admin::presentation::STATUS_KEYS`] and checked here.
     #[test]
     fn every_template_key_exists_in_the_catalog() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
         let catalogs = embedded_catalogs();
         let mut missing: Vec<String> = Vec::new();
         visit_templates(&dir, &catalogs, &mut missing);
+        for key in rust_side_keys() {
+            for (code, catalog) in &catalogs {
+                if !catalog.contains_key(key) {
+                    missing.push(format!("{key} ({code})"));
+                }
+            }
+        }
         assert!(
             missing.is_empty(),
             "unknown i18n keys in templates: {missing:?}"
+        );
+    }
+
+    /// The keys the Rust code looks up by value rather than by a literal
+    /// argument: the status labels of the proxy badges and the error-class
+    /// labels of the fetch journal.
+    fn rust_side_keys() -> Vec<&'static str> {
+        crate::admin::presentation::STATUS_KEYS
+            .iter()
+            .map(|(_, key)| *key)
+            .chain(
+                crate::admin::presentation::ERROR_CLASS_KEYS
+                    .iter()
+                    .map(|(_, key)| *key),
+            )
+            .chain(std::iter::once(
+                crate::admin::presentation::UNKNOWN_STATUS_KEY,
+            ))
+            .chain(std::iter::once(
+                crate::admin::presentation::UNKNOWN_ERROR_CLASS_KEY,
+            ))
+            .collect()
+    }
+
+    /// The same check for the keys the Rust code resolves itself
+    /// (`lang.t("…")`): a typo in a toast or a validation message is
+    /// invisible to the template scan, and the key echoes itself on the
+    /// screen.
+    #[test]
+    fn every_rust_side_key_exists_in_the_catalog() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let catalogs = embedded_catalogs();
+        let mut missing: Vec<String> = Vec::new();
+        let found = visit_rust_sources(&dir, &catalogs, &mut missing);
+        assert!(
+            missing.is_empty(),
+            "unknown i18n keys in the Rust sources: {missing:?}"
+        );
+        // A scan that matches nothing would pass forever: the sources
+        // hold well over a hundred key lookups
+        assert!(
+            found > 100,
+            "the Rust scan found {found} keys, the regex no longer fits the sources"
         );
     }
 
@@ -561,6 +884,9 @@ mod tests {
             r#"{{ self.t("nav.dashboard") }}"#,
             r#"{{ self.t_args("probe.recs_head", &[]) }}"#,
             r#"{{ self.t_named("set.editing_path", &[]) }}"#,
+            // Spaces around the argument and a key with a dash and an
+            // uppercase letter: the scan has to see both
+            r#"{{ self.t( "probe.rec-Sample" ) }}"#,
         );
         let keys: Vec<String> = TEMPLATE_KEY_RE
             .captures_iter(template)
@@ -568,7 +894,12 @@ mod tests {
             .collect();
         assert_eq!(
             keys,
-            ["nav.dashboard", "probe.recs_head", "set.editing_path"]
+            [
+                "nav.dashboard",
+                "probe.recs_head",
+                "set.editing_path",
+                "probe.rec-Sample"
+            ]
         );
 
         let full: HashMap<String, String> =
@@ -632,10 +963,55 @@ mod tests {
         }
     }
 
+    /// The Rust sources, with their test modules cut off: a test may use a
+    /// throwaway key on purpose, and the shipped code must not. Returns
+    /// the number of key lookups the scan saw.
+    fn visit_rust_sources(
+        dir: &std::path::Path,
+        catalogs: &[(String, HashMap<String, String>)],
+        missing: &mut Vec<String>,
+    ) -> usize {
+        let mut found = 0;
+        for entry in std::fs::read_dir(dir).expect("src dir readable") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                found += visit_rust_sources(&path, catalogs, missing);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let text = std::fs::read_to_string(&path).expect("source readable");
+                let text = without_test_module(&text);
+                found += TEMPLATE_KEY_RE.captures_iter(text).count();
+                missing.extend(
+                    missing_keys(text, catalogs)
+                        .into_iter()
+                        .map(|entry| format!("{}: {entry}", path.display())),
+                );
+            }
+        }
+        found
+    }
+
+    /// The part of a source file that ships: everything before its
+    /// `#[cfg(test)] mod …` block.
+    fn without_test_module(text: &str) -> &str {
+        match text.find("\n#[cfg(test)]\nmod ") {
+            Some(idx) => &text[..idx],
+            None => text,
+        }
+    }
+
     /// The `\b` is load-bearing: without it any helper whose name ends in `t`
     /// (`self.range_text("…")`) is read as a catalog lookup for the wrong key.
+    ///
+    /// The character class covers the characters a key may hold (a dot
+    /// separates the domains, a dash and an uppercase letter are allowed so
+    /// a hand-written key is not silently skipped), and the spaces between
+    /// the parenthesis and the argument keep a call written as
+    /// `t( "key" )` in the scan. The scan stops at the closing quote: the
+    /// helpers that take arguments (`t_args`, `t_named`) carry a comma
+    /// there, not a parenthesis.
     static TEMPLATE_KEY_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"\b(?:t_args|t_named|t)\("([a-z0-9_.]+)""#).expect("valid regex")
+        regex::Regex::new(r#"\b(?:t_args|t_named|t)\(\s*"([a-zA-Z0-9_.\-]+)""#)
+            .expect("valid regex")
     });
 
     /// A form template as the macro consumers shape them: `lang` plus an

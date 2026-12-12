@@ -1,63 +1,40 @@
-# Builds the fumox-meow image (docker/meow/Dockerfile, a thin wrapper around
-# a meow-rs release binary) for linux/amd64 and linux/arm64 and pushes a
-# combined multi-arch manifest to GHCR (ghcr.io/viktor45/fumox-meow).
-#
-# MANUAL ONLY: this workflow never runs on push or tags, dispatch it from
-# the Actions tab (or `gh workflow run docker-meow.yml [-f meow_version=v0.22.0]`).
-#
-# The MEOW_VERSION input picks the packaged meow-rs release, exactly like the
-# MEOW_VERSION build arg of docker/meow/Dockerfile (and .env for local
-# builds): `latest` (default) resolves the newest upstream release at build
-# time through the GitHub API; a tag (e.g. v0.22.0) pins one. The input value
-# (whitespace-trimmed) is also applied as an image tag, so a pinned build is
-# addressable as ghcr.io/viktor45/fumox-meow:v0.22.0.
-#
-# Strategy: same as docker.yml, each architecture is built NATIVELY on a
-# matching GitHub runner (the fetch stage runs apt-get, which is painfully
-# slow under QEMU), pushed by digest, and attested per platform with
-# actions/attest-build-provenance; a merge job stitches the already-attested
-# digests into one manifest list.
-#
-# Resulting tags:
-#   MEOW_VERSION=latest  -> latest, main, sha-<shortsha>   (latest only from
-#                           main or a v* tag, same ref gate docker.yml uses)
-#   MEOW_VERSION=v0.22.0 -> v0.22.0, main, sha-<shortsha>  (from any ref)
-#
-# The compose/quadlet stacks use the locally built `fumox-meow:local`; this
-# GHCR image exists for deployments that prefer to pull, point the compose
-# service's `image:` at it and drop its `build:` section.
-
 name: Docker meow
 
 on:
   workflow_dispatch:
     inputs:
       meow_version:
-        description: "meow-rs release to package (tag like v0.22.0, or latest)"
-        required: false
-        default: "latest"
+        description: "meow-rs release to package (a tag like v0.27.0)"
+        required: true
+        type: string
+      meow_sha256_amd64:
+        description: "sha256 of meow-<version>-x86_64-unknown-linux-musl.tar.gz"
+        required: true
+        type: string
+      meow_sha256_arm64:
+        description: "sha256 of meow-<version>-aarch64-unknown-linux-musl.tar.gz"
+        required: true
+        type: string
 
 permissions:
   contents: read
-  packages: write
 
 env:
   REGISTRY: ghcr.io
 
-# This workflow is dispatch-only, so there is no tag-push stampede to
-# collapse; the group exists so two manual runs started minutes apart for
-# the same ref do not race each other over the same tags.
 concurrency:
-  group: docker-meow-${{ github.ref }}
+  group: ghcr-images
   cancel-in-progress: false
 
 jobs:
+  # No Rust quality gate: the wrapper packages a pinned, sha256-verified
+  # upstream binary, not Fumox source. Publishing stays gated by the build's
+  # hash check and the candidate/verify/promote attestation flow below.
   build:
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
-      # Required by actions/attest-build-provenance (OIDC token + writing
-      # the attestation to the registry).
       id-token: write
       attestations: write
     strategy:
@@ -70,39 +47,31 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
       - name: Prepare
-        env:
-          MEOW_INPUT: ${{ inputs.meow_version }}
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          echo "PLATFORM_PAIR=${PLATFORM//\//-}" >> "$GITHUB_ENV"
-          MEOW_VERSION="${MEOW_INPUT//[[:space:]]/}"
-          # Whitespace is stripped above; anything else outside the release-
-          # tag alphabet is rejected before it can reach the download URL,
-          # the published tag list, or the image itself (supply-chain
-          # hygiene: the value is operator input, but fail fast anyway).
-          if ! [[ "$MEOW_VERSION" =~ ^(latest|v?[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-            echo "::error::meow_version must be 'latest' or a tag like v0.22.0, got: $MEOW_VERSION" >&2
-            exit 1
-          fi
-          echo "MEOW_VERSION=${MEOW_VERSION}" >> "$GITHUB_ENV"
-
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Compute image name
         id: image
         env:
           REPO: ${{ github.repository }}
+          PLATFORM: ${{ matrix.platform }}
+          MEOW_INPUT: ${{ inputs.meow_version }}
+          MEOW_SHA256_AMD64_INPUT: ${{ inputs.meow_sha256_amd64 }}
+          MEOW_SHA256_ARM64_INPUT: ${{ inputs.meow_sha256_arm64 }}
         run: |
-          echo "name=${{ env.REGISTRY }}/$(echo "${REPO}" | tr '[:upper:]' '[:lower:]')-meow" \
-            >> "$GITHUB_OUTPUT"
+          echo "name=${REGISTRY}/${REPO,,}-meow" >> "$GITHUB_OUTPUT"
+          echo "PLATFORM_PAIR=${PLATFORM//\//-}" >> "$GITHUB_ENV"
+          MEOW_VERSION="$(scripts/validate-meow-version.sh "$MEOW_INPUT")"
+          echo "MEOW_VERSION=${MEOW_VERSION}" >> "$GITHUB_ENV"
+          for pair in "AMD64:${MEOW_SHA256_AMD64_INPUT}" "ARM64:${MEOW_SHA256_ARM64_INPUT}"; do
+            arch="${pair%%:*}"
+            sum="${pair#*:}"
+            sum="$(printf '%s' "$sum" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+            [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || { echo '::error::expected a 64-character hex sha256' >&2; exit 1; }
+            echo "MEOW_SHA256_${arch}=${sum}" >> "$GITHUB_ENV"
+          done
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -110,46 +79,44 @@ jobs:
 
       - name: Extract metadata
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ${{ steps.image.outputs.name }}
-          tags: |
-            type=ref,event=branch
-            type=sha
-            type=raw,value=${{ env.MEOW_VERSION }},enable=${{ env.MEOW_VERSION != 'latest' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+          flavor: latest=false
+          tags: type=raw,value=${{ env.MEOW_VERSION }}
 
-      # Push the single-platform image by digest only; tags are attached by
-      # the merge job once both architectures exist.
       - name: Build and push by digest
         id: build
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: ./docker/meow
           platforms: ${{ matrix.platform }}
           build-args: |
             MEOW_VERSION=${{ env.MEOW_VERSION }}
+            MEOW_SHA256_AMD64=${{ env.MEOW_SHA256_AMD64 }}
+            MEOW_SHA256_ARM64=${{ env.MEOW_SHA256_ARM64 }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ steps.image.outputs.name }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=fumox-meow-${{ env.PLATFORM_PAIR }}
           cache-to: type=gha,mode=max,scope=fumox-meow-${{ env.PLATFORM_PAIR }}
 
       - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           mkdir -p /tmp/digests
-          digest="${{ steps.build.outputs.digest }}"
-          touch "/tmp/digests/${digest#sha256:}"
+          touch "/tmp/digests/${DIGEST#sha256:}"
 
-      # Attest this single-platform image by digest; the merge job only
-      # stitches already-attested digests into the manifest list.
+      # The controller smoke stand remains disabled because it listens on a port.
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-name: ${{ steps.image.outputs.name }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
 
       - name: Upload digest
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: digest-${{ env.PLATFORM_PAIR }}
           path: /tmp/digests/*
@@ -157,82 +124,75 @@ jobs:
           retention-days: 1
 
   merge:
-    runs-on: ubuntu-latest
     needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     steps:
-      - name: Download digests
-        uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: /tmp/digests
           pattern: digest-*
           merge-multiple: true
 
-      # GITHUB_ENV does not cross jobs, re-derive the trimmed input for the
-      # tag list (must match the build job's tags exactly).
       - name: Prepare
+        id: image
         env:
+          REPO: ${{ github.repository }}
           MEOW_INPUT: ${{ inputs.meow_version }}
         run: |
-          MEOW_VERSION="${MEOW_INPUT//[[:space:]]/}"
-          # Whitespace is stripped above; anything else outside the release-
-          # tag alphabet is rejected before it can reach the download URL,
-          # the published tag list, or the image itself (supply-chain
-          # hygiene: the value is operator input, but fail fast anyway).
-          if ! [[ "$MEOW_VERSION" =~ ^(latest|v?[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-            echo "::error::meow_version must be 'latest' or a tag like v0.22.0, got: $MEOW_VERSION" >&2
-            exit 1
-          fi
+          echo "name=${REGISTRY}/${REPO,,}-meow" >> "$GITHUB_OUTPUT"
+          MEOW_VERSION="$(scripts/validate-meow-version.sh "$MEOW_INPUT")"
           echo "MEOW_VERSION=${MEOW_VERSION}" >> "$GITHUB_ENV"
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute image name
-        id: image
-        env:
-          REPO: ${{ github.repository }}
-        run: |
-          echo "name=${{ env.REGISTRY }}/$(echo "${REPO}" | tr '[:upper:]' '[:lower:]')-meow" \
-            >> "$GITHUB_OUTPUT"
-
       - name: Extract metadata
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ${{ steps.image.outputs.name }}
+          flavor: latest=false
           tags: |
-            type=ref,event=branch
+            type=raw,value=main,enable=${{ github.ref == 'refs/heads/main' }}
+            type=ref,event=branch,prefix=branch-,enable=${{ github.ref != 'refs/heads/main' }}
             type=sha
-            type=raw,value=${{ env.MEOW_VERSION }},enable=${{ env.MEOW_VERSION != 'latest' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+            type=raw,value=${{ env.MEOW_VERSION }}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
 
-      - name: Create manifest list and push
-        working-directory: /tmp/digests
+      - name: Create candidate index
+        id: manifest
         env:
           IMAGE: ${{ steps.image.outputs.name }}
-        run: |
-          # The digest is the FILENAME (one empty file per pushed arch).
-          # Quote into an array explicitly, `printf '%s@sha256:%s ' "$IMAGE" *`
-          # reuses its format for every glob element and would emit
-          # "<digest2>@sha256:" for each source after the first.
-          sources=()
-          for d in *; do
-            [ -f "$d" ] || continue
-            sources+=("${IMAGE}@sha256:${d}")
-          done
-          docker buildx imagetools create \
-            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            "${sources[@]}"
+        run: bash scripts/image-release.sh candidate
 
-      - name: Inspect image
+      - name: Attest the candidate index
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
+
+      - name: Verify candidate index and provenance
         env:
           IMAGE: ${{ steps.image.outputs.name }}
-          VERSION: ${{ steps.meta.outputs.version }}
-        run: |
-          docker buildx imagetools inspect "${IMAGE}:${VERSION}"
+          INDEX_DIGEST: ${{ steps.manifest.outputs.digest }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/image-release.sh verify
+
+      - name: Promote verified index
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          INDEX_DIGEST: ${{ steps.manifest.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: bash scripts/image-release.sh promote

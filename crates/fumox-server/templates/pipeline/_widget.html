@@ -10,12 +10,15 @@
    (Input: filter. Rules: rename + drop, the lists that grow. Output:
    health, geo, sort, limit) so one stage is open at a time. #}
 <div class="ped-modes" role="radiogroup" aria-label="{{ self.t("ped.mode_builder") }} / {{ self.t("ped.mode_json") }}">
-  <button type="button" class="btn small{% if mode == "builder" %} ped-active{% endif %}"
+  {#- Stable ids on every button the widget re-renders: htmx puts the
+      focus back on the element with the same id after the swap, so the
+      keyboard does not fall to <body> on a mode change. -#}
+  <button type="button" id="ped-mode-builder" class="btn small{% if mode == "builder" %} ped-active{% endif %}"
           hx-post="/admin/pipeline/mode?to=builder{% if profile %}&profile=1{% endif %}"
           hx-target="#ped-widget" hx-swap="innerHTML"
           hx-include="[name^='ped_'], [name='pipeline'], [name='_csrf']"
           role="radio" aria-checked="{% if mode == "builder" %}true{% else %}false{% endif %}">{{ self.t("ped.mode_builder") }}</button>
-  <button type="button" class="btn small{% if mode == "raw" %} ped-active{% endif %}"
+  <button type="button" id="ped-mode-raw" class="btn small{% if mode == "raw" %} ped-active{% endif %}"
           hx-post="/admin/pipeline/mode?to=raw{% if profile %}&profile=1{% endif %}"
           hx-target="#ped-widget" hx-swap="innerHTML"
           hx-include="[name^='ped_'], [name='pipeline'], [name='_csrf']"
@@ -23,6 +26,11 @@
   <input type="hidden" name="_csrf" value="{{ csrf }}">
   <input type="hidden" name="pipeline_mode" value="{{ mode }}">
 </div>
+{#- The mode switch, the presets and the row buttons act through htmx
+    endpoints, so they do nothing without JavaScript. The note (and the
+    base.html <noscript> style that hides them) keeps the inert controls
+    from looking like working ones. -#}
+<noscript><p class="hint">{{ self.t("ped.no_js_hint") }}</p></noscript>
 
 {% if mode == "raw" %}
 <div class="field">
@@ -38,24 +46,33 @@
   {% endmatch %}
 </div>
 {% else %}
+{% match builder %}
+{% when Some with (builder) %}
+{#- A preset replaces the rules the user has built, so it asks before it
+    does: the rest of the form is untouched, only the builder state
+    changes. -#}
 <div class="ped-presets" role="group" aria-labelledby="ped-presets-label">
   <span id="ped-presets-label" class="hint">{{ self.t("ped.presets") }}</span>
-  <button type="button" class="btn small"
+  <button type="button" id="ped-preset-workers" class="btn small"
           hx-post="/admin/pipeline/preset?name=workers{% if profile %}&amp;profile=1{% endif %}"
           hx-target="#ped-widget" hx-swap="innerHTML"
-          hx-include="[name='_csrf']">{{ self.t("ped.preset_workers") }}</button>
-  <button type="button" class="btn small"
+          hx-include="[name='_csrf']"
+          hx-confirm="{{ self.t("ped.preset_confirm").replace("{name}", self.t("ped.preset_workers")) }}">{{ self.t("ped.preset_workers") }}</button>
+  <button type="button" id="ped-preset-country" class="btn small"
           hx-post="/admin/pipeline/preset?name=country{% if profile %}&amp;profile=1{% endif %}"
           hx-target="#ped-widget" hx-swap="innerHTML"
-          hx-include="[name='_csrf']">{{ self.t("ped.preset_country") }}</button>
-  <button type="button" class="btn small"
+          hx-include="[name='_csrf']"
+          hx-confirm="{{ self.t("ped.preset_confirm").replace("{name}", self.t("ped.preset_country")) }}">{{ self.t("ped.preset_country") }}</button>
+  <button type="button" id="ped-preset-clean" class="btn small"
           hx-post="/admin/pipeline/preset?name=clean{% if profile %}&amp;profile=1{% endif %}"
           hx-target="#ped-widget" hx-swap="innerHTML"
-          hx-include="[name='_csrf']">{{ self.t("ped.preset_clean") }}</button>
-  <button type="button" class="btn small"
+          hx-include="[name='_csrf']"
+          hx-confirm="{{ self.t("ped.preset_confirm").replace("{name}", self.t("ped.preset_clean")) }}">{{ self.t("ped.preset_clean") }}</button>
+  <button type="button" id="ped-preset-blank" class="btn small"
           hx-post="/admin/pipeline/preset?name=blank{% if profile %}&amp;profile=1{% endif %}"
           hx-target="#ped-widget" hx-swap="innerHTML"
-          hx-include="[name='_csrf']">{{ self.t("ped.preset_blank") }}</button>
+          hx-include="[name='_csrf']"
+          hx-confirm="{{ self.t("ped.preset_confirm").replace("{name}", self.t("ped.preset_blank")) }}">{{ self.t("ped.preset_blank") }}</button>
 </div>
 {% if profile %}
 {# The tri-state hint (ped.tri_state_hint) explains section override
@@ -143,8 +160,64 @@
             <div class="hint">{{ self.t("ped.exclude_asns_hint") }}</div>
           </div>
         </div>
+        <div class="ped-columns">
+          <div class="field">
+            <label for="ped-colo">{{ self.t("ped.colo_label") }}</label>
+            <input type="text" name="ped_filter_colo" id="ped-colo" value="{{ builder.state.colo }}"
+                   placeholder="{{ self.t("ped.colo_placeholder") }}" autocomplete="off">
+            <div class="hint">{{ self.t("ped.colo_hint") }}</div>
+          </div>
+          <div class="field">
+            <label for="ped-excl-colo">{{ self.t("ped.exclude_colo_label") }}</label>
+            <input type="text" name="ped_filter_exclude_colo" id="ped-excl-colo" value="{{ builder.state.exclude_colo }}"
+                   placeholder="{{ self.t("ped.colo_placeholder") }}" autocomplete="off">
+            <div class="hint">{{ self.t("ped.exclude_colo_hint") }}</div>
+          </div>
+        </div>
+        <div class="ped-columns">
+          <div class="field">
+            <label for="ped-loc">{{ self.t("ped.loc_label") }}</label>
+            <input type="text" name="ped_filter_loc" id="ped-loc" value="{{ builder.state.loc }}"
+                   placeholder="{{ self.t("ped.loc_placeholder") }}" autocomplete="off">
+            <div class="hint">{{ self.t("ped.loc_hint") }}</div>
+          </div>
+          <div class="field">
+            <label for="ped-excl-loc">{{ self.t("ped.exclude_loc_label") }}</label>
+            <input type="text" name="ped_filter_exclude_loc" id="ped-excl-loc" value="{{ builder.state.exclude_loc }}"
+                   placeholder="{{ self.t("ped.loc_placeholder") }}" autocomplete="off">
+            <div class="hint">{{ self.t("ped.exclude_loc_hint") }}</div>
+          </div>
+        </div>
+        <div class="ped-columns">
+          <div class="field">
+            <label for="ped-egress-countries">{{ self.t("ped.egress_countries_label") }}</label>
+            <input type="text" name="ped_filter_egress_countries" id="ped-egress-countries" value="{{ builder.state.egress_countries }}"
+                   placeholder="{{ self.t("ped.loc_placeholder") }}" autocomplete="off">
+            <div class="hint">{{ self.t("ped.egress_countries_hint") }}</div>
+          </div>
+          <div class="field">
+            <label for="ped-egress-asns">{{ self.t("ped.egress_asns_label") }}</label>
+            <input type="text" name="ped_filter_egress_asns" id="ped-egress-asns" value="{{ builder.state.egress_asns }}"
+                   placeholder="{{ self.t("ped.asns_placeholder") }}" inputmode="numeric" autocomplete="off">
+            <div class="hint">{{ self.t("ped.egress_asns_hint") }}</div>
+          </div>
+        </div>
+        <div class="field">
+          <div class="hint">{{ self.t("ped.warp_label") }}</div>
+          {% for (state, selected) in builder.warp_states %}
+          <span class="check-row">
+            <input type="checkbox" name="ped_filter_warp" value="{{ state }}" id="ped-warp-{{ state }}" {% if selected %}checked{% endif %}>
+            <label for="ped-warp-{{ state }}">{{ state }}</label>
+          </span>
+          {% endfor %}
+          <div class="hint">{{ self.t("ped.warp_hint") }}</div>
+        </div>
         <div class="field">
           <span class="check-row">
+            {# The hidden companion makes the checkbox tri-state: an
+               unchecked box submits "0", a checked one "1" (the last
+               value of the name wins). #}
+            <input type="hidden" name="ped_forbid_insecure" value="0">
             <input type="checkbox" name="ped_forbid_insecure" value="1" id="ped-forbid-insecure" {% if builder.state.forbid_insecure %}checked{% endif %}>
             <label for="ped-forbid-insecure">{{ self.t("ped.forbid_insecure") }}</label>
           </span>
@@ -157,10 +230,15 @@
   <section id="pedtab-rules-pane" class="tab-pane" role="tabpanel" aria-labelledby="pedtab-rules-label">
     <div class="hint">{{ self.t("ped.tab_rules_hint") }}</div>
 
-    <div class="field">
+    <div class="field" data-ped-section="rename">
       <h3 class="ped-section-heading" id="ped-section-rename">
         {{ self.t("ped.section_rename") }}
         <span class="badge neutral ped-count" data-ped-count="rename"{% if builder.state.rename.is_empty() %} hidden{% endif %}>{{ builder.state.rename.len() }}</span>
+        {#- Announces the rule-list swaps (app.js fills it): the rows
+            container is re-rendered wholesale and stays silent, so this
+            region sits outside the swap and is never recreated. -#}
+        <span class="visually-hidden" role="status" aria-live="polite" data-ped-live="ped-rows"
+              data-list-changed="{{ self.t("ped.rows_changed") }}"></span>
       </h3>
       {% if profile %}
       <div class="ped-modes3" role="radiogroup" aria-labelledby="ped-section-rename">
@@ -178,19 +256,42 @@
         </span>
       </div>
       {% endif %}
-      <div id="ped-rows" class="ped-rows">
-        {% include "pipeline/_rows_rename.html" %}
+      {#- The rule rows follow the same visibility contract as the other
+          sections' inner blocks: hidden on `skip` (profile form only, the
+          source form carries no toggle), server-side so the state matches
+          the rendered radios before the JS runs. -#}
+      <div class="ped-inner" data-ped-inner="rename"{% if profile && !builder.rename_section_active() %} hidden{% endif %}>
+        {#- Visible column captions for the rule rows: the fields carry
+            only a placeholder (gone once a value is typed) and an
+            aria-label. Sits outside #ped-rows — htmx re-renders that
+            container wholesale — and is aria-hidden: the inputs keep
+            their own labels, the captions must not double-announce.
+            The hidden arrow and the trailing spacer mirror the row
+            layout so each caption sits over its column. -#}
+        <div class="ped-row-head" aria-hidden="true">
+          <span class="head-grow">{{ self.t("ped.rename_match") }}</span>
+          <span class="ped-arrow">→</span>
+          <span class="head-grow">{{ self.t("ped.rename_replace") }}</span>
+          <span class="head-flags">{{ self.t("ped.rename_flags") }}</span>
+          <span>{{ self.t("ped.rename_target") }}</span>
+          <span></span>
+        </div>
+        <div id="ped-rows" class="ped-rows">
+          {% include "pipeline/_rows_rename.html" %}
+        </div>
+        <button class="btn small" type="button"
+                hx-post="/admin/pipeline/rows"
+                hx-target="#ped-rows" hx-swap="innerHTML"
+                hx-include="[name^='ped_'], [name='_csrf']">{{ self.t("ped.rename_add") }}</button>
       </div>
-      <button class="btn small" type="button"
-              hx-post="/admin/pipeline/rows"
-              hx-target="#ped-rows" hx-swap="innerHTML"
-              hx-include="[name^='ped_'], [name='_csrf']">{{ self.t("ped.rename_add") }}</button>
     </div>
 
-    <div class="field">
+    <div class="field" data-ped-section="drop">
       <h3 class="ped-section-heading" id="ped-section-drop">
         {{ self.t("ped.section_drop") }}
         <span class="badge neutral ped-count" data-ped-count="drop"{% if builder.state.drop.is_empty() %} hidden{% endif %}>{{ builder.state.drop.len() }}</span>
+        <span class="visually-hidden" role="status" aria-live="polite" data-ped-live="ped-drop-rows"
+              data-list-changed="{{ self.t("ped.rows_changed") }}"></span>
       </h3>
       {% if profile %}
       <div class="ped-modes3" role="radiogroup" aria-labelledby="ped-section-drop">
@@ -209,13 +310,24 @@
       </div>
       {% endif %}
       <div class="hint">{{ self.t("ped.drop_hint") }}</div>
-      <div id="ped-drop-rows" class="ped-rows">
-        {% include "pipeline/_rows_drop.html" %}
+      <div class="ped-inner" data-ped-inner="drop"{% if profile && !builder.drop_section_active() %} hidden{% endif %}>
+        {#- Column captions as on the rename rows above; the first
+            column holds a regex or (for the ASN target) AS numbers,
+            which the caption names. -#}
+        <div class="ped-row-head" aria-hidden="true">
+          <span class="head-grow">{{ self.t("ped.drop_match_column") }}</span>
+          <span class="head-flags">{{ self.t("ped.drop_flags") }}</span>
+          <span>{{ self.t("ped.drop_target") }}</span>
+          <span></span>
+        </div>
+        <div id="ped-drop-rows" class="ped-rows">
+          {% include "pipeline/_rows_drop.html" %}
+        </div>
+        <button class="btn small" type="button"
+                hx-post="/admin/pipeline/rows?section=drop"
+                hx-target="#ped-drop-rows" hx-swap="innerHTML"
+                hx-include="[name^='ped_'], [name='_csrf']">{{ self.t("ped.drop_add") }}</button>
       </div>
-      <button class="btn small" type="button"
-              hx-post="/admin/pipeline/rows?section=drop"
-              hx-target="#ped-drop-rows" hx-swap="innerHTML"
-              hx-include="[name^='ped_'], [name='_csrf']">{{ self.t("ped.drop_add") }}</button>
     </div>
   </section>
 
@@ -241,12 +353,49 @@
         </div>
         <div class="ped-inner" data-ped-inner="health"{% if !builder.health_section_active() %} hidden{% endif %}>
           <div class="hint">{{ self.t("ped.health_exclude") }}</div>
+          {#- The label is the localized status name, the same wording the
+              dashboard legend and the status badges use; the value and the
+              id keep the wire token the form round-trips. -#}
           {% for (status, selected) in builder.statuses %}
           <span class="check-row">
             <input type="checkbox" name="ped_health_exclude" value="{{ status }}" id="ped-status-{{ status }}" {% if selected %}checked{% endif %}>
-            <label for="ped-status-{{ status }}">{{ status }}</label>
+            <label for="ped-status-{{ status }}">{{ self.health_status_label(status) }}</label>
           </span>
           {% endfor %}
+        </div>
+      </div>
+
+      <div class="field" data-ped-section="speed">
+        <h3 class="ped-section-heading" id="ped-section-speed">{{ self.t("ped.section_speed") }}</h3>
+        <div class="ped-modes3" role="radiogroup" aria-labelledby="ped-section-speed">
+          <span class="check-row">
+            <input type="radio" name="ped_speed" value="skip" id="ped-speed-skip" {% if !builder.state.speed_set && !builder.state.speed_defaults %}checked{% endif %}>
+            <label for="ped-speed-skip">{{ self.t("ped.mode_skip") }}</label>
+          </span>
+          <span class="check-row">
+            <input type="radio" name="ped_speed" value="defaults" id="ped-speed-defaults" {% if builder.state.speed_defaults %}checked{% endif %}>
+            <label for="ped-speed-defaults">{{ self.t("ped.mode_defaults") }}</label>
+          </span>
+          <span class="check-row">
+            <input type="radio" name="ped_speed" value="set" id="ped-speed-set" {% if builder.state.speed_set %}checked{% endif %}>
+            <label for="ped-speed-set">{{ self.t("ped.mode_set") }}</label>
+          </span>
+        </div>
+        <div class="ped-inner" data-ped-inner="speed"{% if !builder.speed_section_active() %} hidden{% endif %}>
+          <div class="ped-columns">
+            <div class="field">
+              <label for="ped-speed-min">{{ self.t("ped.speed_min_label") }}</label>
+              <input type="number" min="0" step="0.1" name="ped_speed_min_mbps" id="ped-speed-min" value="{{ builder.state.speed_min_mbps }}"
+                     aria-labelledby="ped-section-speed" autocomplete="off">
+              <div class="hint">{{ self.t("ped.speed_min_hint") }}</div>
+            </div>
+            <div class="field">
+              <label for="ped-speed-age">{{ self.t("ped.speed_age_label") }}</label>
+              <input type="number" min="1" step="1" name="ped_speed_max_age_secs" id="ped-speed-age" value="{{ builder.state.speed_max_age_secs }}"
+                     aria-labelledby="ped-section-speed" autocomplete="off">
+              <div class="hint">{{ self.t("ped.speed_age_hint") }}</div>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -268,6 +417,10 @@
         </div>
         <div class="ped-inner" data-ped-inner="geo"{% if !builder.geo_section_active() %} hidden{% endif %}>
           <span class="check-row">
+            {# The hidden companion makes the checkbox tri-state: an
+               unchecked box submits "0", a checked one "1" (the last
+               value of the name wins). #}
+            <input type="hidden" name="ped_geo_enabled" value="0">
             <input type="checkbox" name="ped_geo_enabled" value="1" id="ped-geo-enabled" {% if builder.state.geo_enabled %}checked{% endif %}>
             <label for="ped-geo-enabled">{{ self.t("ped.geo_disable_label") }}</label>
           </span>
@@ -328,6 +481,7 @@
         </div>
         <div class="ped-inner" data-ped-inner="limit"{% if !builder.limit_section_active() %} hidden{% endif %}>
           <input type="number" min="1" step="1" name="ped_limit_count" id="ped-limit-count" value="{{ builder.state.limit_count }}"
+                 aria-labelledby="ped-section-limit"
                  placeholder="{{ self.t("ped.limit_placeholder") }}">
           <div class="hint">{{ self.t("ped.limit_hint") }}</div>
         </div>
@@ -335,6 +489,12 @@
     </div>
   </section>
 
-  <div id="ped-preview">{{ preview_html | safe }}</div>
+  {#- The preview is a live region: the verdict and the errors it lists
+      are announced when the builder changes. The JSON block opts out
+      (aria-live="off"), it is re-rendered on every keystroke and would
+      drown the verdict. -#}
+  <div id="ped-preview" role="status" aria-live="polite">{{ preview_html | safe }}</div>
 </div>
+{% when None %}
+{% endmatch %}
 {% endif %}
